@@ -1,0 +1,19 @@
+# OPPO / HeyMelody material - never commit (regenerate locally from your own APK)
+*.apk
+data/
+assets/
+
+# Python / tooling
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+build/
+dist/
+*.spec
+
+# OS / editor
+Thumbs.db
+.DS_Store
+.vscode/
+.idea/
