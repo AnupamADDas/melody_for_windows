@@ -67,6 +67,25 @@ run.bat
   Android VectorDrawables through SVG.
 - Both outputs are OPPO's material: keep them local and don't redistribute them.
 
+## Building the installer
+
+```powershell
+winget install JRSoftware.InnoSetup          # once
+.venv\Scripts\pip install pyinstaller        # once
+powershell -ExecutionPolicy Bypass -File packaging\build.ps1
+```
+
+This produces two outputs:
+- `dist\Melody\Melody.exe`, a one-folder PyInstaller build.
+- `dist\MelodySetup-<version>.exe`, a per-user installer. It adds a Start-menu entry, an
+  optional desktop icon and an optional "start with Windows" entry (that one launches into the
+  tray), plus an uninstaller.
+
+The version comes from `melody/__init__.py`. To smoke-test a build, run
+`Melody.exe --selftest`. It loads the resources, scans Bluetooth, writes the results to
+`%LOCALAPPDATA%\Melody\melody.log` and quits. The installer bundles `data/` and `assets/`, so
+publish it only in a private repository.
+
 ## Usage
 
 1. Pair and connect the earbuds in Windows Bluetooth settings.
