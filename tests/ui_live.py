@@ -5,6 +5,8 @@ Usage: .venv\\Scripts\\python tests\\ui_live.py <MAC> "<name>" <out_dir>
 import os
 import sys
 
+os.environ.setdefault("MELODY_PROFILE", "test")   # never touch the user's settings
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from PySide6.QtCore import QTimer  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402

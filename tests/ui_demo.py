@@ -5,6 +5,8 @@ Usage: .venv\\Scripts\\python tests\\ui_demo.py <out_dir> [light|dark]
 import os
 import sys
 
+os.environ.setdefault("MELODY_PROFILE", "test")   # never touch the user's settings
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(__file__))
 

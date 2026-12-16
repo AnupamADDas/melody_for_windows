@@ -37,6 +37,11 @@ in which order still comes from the decompiled app:
 Also: a tray icon with battery level and quick noise-mode switching; Esc, the mouse back button
 or a swipe from the left edge goes back.
 
+**Window size** adapts to the screen. The first launch sizes a tall column from the usable area
+of the screen it opens on (any resolution, scaling or orientation). After that, the size and
+position you leave it at are remembered. Whenever the window moves to another monitor, or the
+resolution, scaling or taskbar changes, it is re-fitted to stay fully on screen.
+
 ## Motion
 
 All motion runs on springs (`gui/motion.py`: damping ratio + response, like SwiftUI), so every
@@ -149,6 +154,7 @@ tests/ui_live.py         read-only UI walk-through against real earbuds
 tests/perf_probe.py      page-build times and animation frame timing
 tests/motion_test.py     interrupted push, swipe-back, sheet drag/flick, segmented control,
                          animations surviving a widget deleted mid-animation
+tests/window_fit_test.py window fits screens from 1280x720 @125% to 4K and portrait
 tools/raw_console.py     send raw commands:  raw_console.py <MAC> 0106 "010C 0101"
 tools/live_check.py      dump everything the client reads from a device
 tools/probe_devices.py   list paired devices + RFCOMM services

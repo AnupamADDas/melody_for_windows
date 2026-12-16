@@ -13,10 +13,11 @@ Device events go only to the visible page; hidden pages refresh when they come b
 from __future__ import annotations
 
 import logging
+import os
 import time
 from typing import Callable, Optional
 
-from PySide6.QtCore import QEvent, QRectF, QSettings, Qt, QTimer
+from PySide6.QtCore import QEvent, QRect, QRectF, QSettings, Qt, QTimer
 from PySide6.QtGui import QAction, QCloseEvent, QColor, QLinearGradient, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMainWindow, QMenu, QSystemTrayIcon, QWidget
 
@@ -38,6 +39,17 @@ PAGES = {"equalizer": EqualizerPage, "custom_eq": CustomEqPage, "controls": Cont
          "find": FindPage, "more": MoreSettingsPage, "fit": FitTestPage}
 EDGE = 22   # px from the left edge that starts a swipe-back
 log = logging.getLogger(__name__)
+
+
+def default_geometry(avail: QRect, frame_w: int, frame_h: int, min_w: int, min_h: int) -> QRect:
+    """First-run client geometry for a screen's usable area: a tall, phone-like column (width =
+    0.6 x height, 380..600 px) with a 4% margin, centred - whatever the resolution or scaling."""
+    margin = int(avail.height() * 0.04)
+    h = max(min_h, min(960, avail.height() - frame_h - 2 * margin))
+    w = max(min_w, min(600, avail.width() - frame_w - 2 * margin, round(h * 0.6)))
+    x = avail.x() + (avail.width() - w - frame_w) // 2
+    y = avail.y() + (avail.height() - h - frame_h) // 2
+    return QRect(x + frame_w // 2, y + frame_h - frame_w // 2, w, h)   # client area inside the frame
 
 
 class SlideLayer(QWidget):
@@ -70,7 +82,10 @@ class MainWindow(QMainWindow):
     def __init__(self, catalog: ModelCatalog) -> None:
         super().__init__()
         self.catalog = catalog
-        self.settings = QSettings("MelodyWindows", "Melody")
+        # MELODY_PROFILE gives tests / tools their own settings (never the user's window size or
+        # last device)
+        profile = os.environ.get("MELODY_PROFILE")
+        self.settings = QSettings("MelodyWindows", f"Melody-{profile}" if profile else "Melody")
         self.worker = Worker(catalog)
         self.devices: list = []
         self.current: Optional[tuple[str, str]] = None
@@ -79,8 +94,7 @@ class MainWindow(QMainWindow):
         self._tray_sig = None
         self.setWindowTitle(S("heymelody_app_name"))
         self.setWindowIcon(app_icon())
-        self.resize(440, 900)
-        self.setMinimumSize(380, 620)
+        self._place_window()
 
         self.host = QWidget()
         self.setCentralWidget(self.host)
@@ -427,6 +441,94 @@ class MainWindow(QMainWindow):
         lvl = min((lvl for s, lvl, _c in batt if s != P.CASE), default=None)
         self.tray.setIcon(battery_icon(lvl) if st.connected and lvl is not None else app_icon())
 
+    # ================================================================ window placement
+    # Everything is derived from the usable area of the window's current screen, so the window
+    # fits any resolution / scaling (a fixed 440x900 overflowed a 1080p display at 125%).
+    FRAME = 40          # title bar + borders (not part of resize()) before the window has a frame
+    MIN_W, MIN_H = 380, 560
+
+    def _screen(self):
+        return (QApplication.screenAt(self.frameGeometry().center()) or self.screen()
+                or QApplication.primaryScreen())
+
+    def _frame_extra(self) -> tuple[int, int]:
+        fr = self.frameGeometry()
+        ew, eh = fr.width() - self.width(), fr.height() - self.height()
+        return (ew, eh) if eh > 0 else (16, self.FRAME)          # no frame yet -> estimate
+
+    def _apply_limits(self, avail) -> None:
+        """Minimum size never larger than the screen (small laptops, high scaling)."""
+        ew, eh = self._frame_extra()
+        self.setMinimumSize(min(self.MIN_W, avail.width() - ew), min(self.MIN_H, avail.height() - eh))
+
+    def _place_window(self) -> None:
+        screen = QApplication.primaryScreen()
+        if screen is None:
+            self.resize(440, 760)
+            return
+        saved = self.settings.value("window_geometry")
+        if saved is not None and self.restoreGeometry(saved):   # the user's own size/position
+            self._fit_to_screen()
+            return
+        avail = screen.availableGeometry()
+        self._apply_limits(avail)
+        ew, eh = self._frame_extra()
+        self.setGeometry(default_geometry(avail, ew, eh, self.minimumWidth(), self.minimumHeight()))
+
+    def _fit_to_screen(self, *_args) -> None:
+        """Keep the whole window on its current screen - after restoring, moving to another
+        monitor, or a resolution / scaling / taskbar change."""
+        screen = self._screen()
+        if screen is None or self.isMaximized() or self.isFullScreen():
+            return
+        avail = screen.availableGeometry()
+        self._apply_limits(avail)
+        ew, eh = self._frame_extra()
+        w = min(self.width(), avail.width() - ew)
+        h = min(self.height(), avail.height() - eh)
+        if (w, h) != (self.width(), self.height()):
+            self.resize(max(self.minimumWidth(), w), max(self.minimumHeight(), h))
+        fr = self.frameGeometry()
+        x = min(max(fr.x(), avail.left()), avail.right() + 1 - fr.width())
+        y = min(max(fr.y(), avail.top()), avail.bottom() + 1 - fr.height())
+        if (x, y) != (fr.x(), fr.y()):
+            self.move(x, y)
+
+    def _watch_screen(self, screen=None) -> None:
+        """Re-fit when the window changes screen or the screen's usable area changes."""
+        handle = self.windowHandle()
+        if handle is None:
+            return
+        if not getattr(self, "_screen_hooked", False):
+            self._screen_hooked = True
+            handle.screenChanged.connect(self._watch_screen)
+        old = getattr(self, "_watched", None)
+        if old is not None:
+            try:
+                old.availableGeometryChanged.disconnect(self._fit_to_screen)
+            except (RuntimeError, TypeError):
+                pass
+        self._watched = screen or handle.screen()
+        if self._watched is not None:
+            self._watched.availableGeometryChanged.connect(self._fit_to_screen)
+        if screen is not None:                                  # moved to another monitor
+            QTimer.singleShot(0, self._fit_to_screen)
+
+    def showEvent(self, e) -> None:  # noqa: N802
+        super().showEvent(e)
+        if not getattr(self, "_shown_once", False):
+            self._shown_once = True
+            self._watch_screen()
+            QTimer.singleShot(0, self._fit_to_screen)           # real frame size known now
+
+    def _save_window(self) -> None:
+        if not self.isMinimized():
+            self.settings.setValue("window_geometry", self.saveGeometry())
+
+    def hideEvent(self, e) -> None:  # noqa: N802
+        self._save_window()                               # hiding to the tray counts as closing
+        super().hideEvent(e)
+
     def show_normal(self) -> None:
         self.showNormal()
         self.raise_()
@@ -453,6 +555,7 @@ class MainWindow(QMainWindow):
             self.hide()
             e.ignore()
             return
+        self._save_window()
         self.worker.shutdown()
         self.tray.hide()
         e.accept()

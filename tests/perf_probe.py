@@ -1,6 +1,8 @@
 ﻿"""Measure transition smoothness (frames, frame gaps) and rebuild costs against the simulated device."""
 import os
 import sys
+
+os.environ.setdefault("MELODY_PROFILE", "test")   # never touch the user's settings
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
