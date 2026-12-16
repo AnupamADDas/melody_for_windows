@@ -4,13 +4,13 @@ from __future__ import annotations
 from typing import Optional
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QHBoxLayout, QLineEdit, QSlider, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLineEdit, QVBoxLayout, QWidget
 
 from melody import protocol as P
 
 from .. import theme
 from ..strings import S, eq_name, eq_summary, eq_title
-from ..widgets import Card, ChoiceRow, InfoButton, Row, SliderRow, SwitchRow, button, label
+from ..widgets import Card, ChoiceRow, InfoButton, Row, Slider, SliderRow, SwitchRow, button, label
 from .base import Page
 
 DEFAULT_FREQS = [62, 250, 1000, 4000, 8000, 16000]   # vb/p.java:115
@@ -138,18 +138,16 @@ class CustomEqPage(Page):
         grid = QHBoxLayout(grid_w)
         grid.setContentsMargins(12, 18, 12, 14)
         grid.setSpacing(4)
-        self.sliders: list[QSlider] = []
+        self.sliders: list[Slider] = []
         for f, g in zip(freqs, gains):
             col = QVBoxLayout()
             col.setSpacing(8)
             val = label(f"{g:+d}" if g else "0", "rowSummary")
             val.setAlignment(Qt.AlignHCenter)
-            s = QSlider(Qt.Vertical)
-            s.setStyleSheet(theme.qss_slider())
+            s = Slider(Qt.Vertical)
             s.setRange(self.mn, self.mx)
             s.setValue(g)
             s.setMinimumHeight(230)
-            s.setCursor(Qt.PointingHandCursor)
             s.valueChanged.connect(lambda v, lab=val: lab.setText(f"{v:+d}" if v else "0"))
             s.sliderReleased.connect(self.preview)
             fl = label(_freq_text(f), "footer")

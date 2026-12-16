@@ -11,11 +11,16 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import math
+import threading
 import time
 from typing import Callable, Optional
 
-from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, Qt, Signal
+from shiboken6 import isValid
+
+log = logging.getLogger(__name__)
 
 # ----------------------------------------------------------------------------- accessibility
 _reduced: Optional[bool] = None
@@ -81,35 +86,100 @@ class VelocityTracker:
 
 
 # ----------------------------------------------------------------------------- spring
+_fine = False
+
+
+def _fine_timer(on: bool) -> None:
+    """Windows' default timer tick is 15.6 ms, so an 8 ms animation timer really fires at ~64 Hz
+    with uneven pacing. Request 1 ms resolution only while something animates (as browsers do)."""
+    global _fine
+    if on == _fine:
+        return
+    try:
+        winmm = ctypes.windll.winmm
+        (winmm.timeBeginPeriod if on else winmm.timeEndPeriod)(1)
+        _fine = on
+    except Exception:  # noqa: BLE001 - not Windows / no winmm
+        pass
+
+
+class _VsyncThread(threading.Thread):
+    """CADisplayLink for Windows: waits for each DWM composition (DwmFlush returns once per
+    display refresh) and asks the UI thread for one animation frame. A Qt timer can't do this -
+    its 15.6 ms tick beats against a 16.7 ms (60 Hz) refresh and drops/doubles frames."""
+
+    def __init__(self, ticker: "_Ticker") -> None:
+        super().__init__(name="vsync", daemon=True)
+        self.ticker = ticker
+        self.active = threading.Event()
+        self.pending = False          # one frame request in flight at a time (no backlog)
+        try:
+            self.dwm_flush = ctypes.windll.dwmapi.DwmFlush
+        except Exception:  # noqa: BLE001
+            self.dwm_flush = None
+
+    def run(self) -> None:
+        while True:
+            self.active.wait()
+            t0 = time.perf_counter()
+            ok = self.dwm_flush is not None and self.dwm_flush() == 0
+            if not ok or time.perf_counter() - t0 < 0.002:   # no compositor: plain ~120 Hz pacing
+                time.sleep(0.008)
+            if not self.active.is_set() or self.pending:
+                continue
+            try:
+                if not isValid(self.ticker):
+                    return
+                self.pending = True
+                self.ticker.frame.emit()        # queued to the UI thread
+            except RuntimeError:                # app shutting down
+                return
+
+
 class _Ticker(QObject):
-    """One display-rate clock shared by all running springs."""
+    """One display-synced clock shared by all running springs."""
+    frame = Signal()
 
     def __init__(self) -> None:
         super().__init__()
-        self.timer = QTimer(self)
-        self.timer.setTimerType(Qt.PreciseTimer)
-        self.timer.setInterval(8)
-        self.timer.timeout.connect(self._tick)
         self.springs: set["Spring"] = set()
         self.last = time.perf_counter()
+        self.frame.connect(self._tick, Qt.QueuedConnection)
+        self.clock = _VsyncThread(self)
+        self.clock.start()
 
     def add(self, s: "Spring") -> None:
         if not self.springs:
             self.last = time.perf_counter()
-            self.timer.start()
+            _fine_timer(True)
+            self.clock.active.set()
         self.springs.add(s)
 
     def remove(self, s: "Spring") -> None:
+        if s not in self.springs:
+            return
         self.springs.discard(s)
         if not self.springs:
-            self.timer.stop()
+            self.clock.active.clear()
+            _fine_timer(False)
 
     def _tick(self) -> None:
+        self.clock.pending = False
+        if not self.springs:
+            return
         now = time.perf_counter()
         dt = min(now - self.last, 0.05)
         self.last = now
         for s in list(self.springs):
-            s._step(dt)
+            if not isValid(s):                   # its widget was deleted mid-animation
+                self.remove(s)
+                continue
+            try:
+                s._step(dt)
+            except Exception:  # noqa: BLE001 - one broken animation must not stall the others
+                log.exception("spring step failed")
+                s.running = False
+                self.remove(s)
 
 
 _ticker: Optional[_Ticker] = None

@@ -59,8 +59,15 @@ animation can be interrupted and retargeted from where it is without a jump in v
 - **No app-wide Qt stylesheet.** Labels take their font and colours from the palette. Cards,
   sheets and dividers paint themselves. Only buttons, sliders, the text field and scrollbars get
   a small per-widget stylesheet.
+- **Frame clock:** springs advance once per display refresh. A background thread waits on
+  `DwmFlush` (the next DWM composition, like CADisplayLink) and requests one frame from the UI
+  thread. A Qt timer can't do this: Windows' 15.6 ms timer tick beats against a 60 Hz refresh
+  and drops or doubles frames. A spring whose widget is deleted mid-animation is dropped from the
+  clock instead of stalling the others.
 - **Page transitions** move two cached snapshots on one layer (two blits per frame); measured
-  frame gaps stay at ~8 ms (`tests/perf_probe.py`).
+  frame gaps match the refresh interval (`tests/perf_probe.py`).
+- **Separators** are exactly one physical pixel at any display scale (a 1px line at 125% would
+  land on one or two pixel rows).
 - **Navigation-bar blur** blurs only the strip under the bar, and only when the scroll position
   changes.
 - **Sheets and dialogs** draw over a snapshot of the window, so live pages don't repaint during
@@ -140,7 +147,8 @@ gui/main_window.py       navigation stack, spring transitions, edge swipe-back, 
 tests/ui_demo.py         drives the whole UI against a simulated Nord Buds 3 Pro (screenshots)
 tests/ui_live.py         read-only UI walk-through against real earbuds
 tests/perf_probe.py      page-build times and animation frame timing
-tests/motion_test.py     interrupted push, swipe-back, sheet drag/flick, segmented control
+tests/motion_test.py     interrupted push, swipe-back, sheet drag/flick, segmented control,
+                         animations surviving a widget deleted mid-animation
 tools/raw_console.py     send raw commands:  raw_console.py <MAC> 0106 "010C 0101"
 tools/live_check.py      dump everything the client reads from a device
 tools/probe_devices.py   list paired devices + RFCOMM services

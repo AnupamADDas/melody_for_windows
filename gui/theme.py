@@ -102,14 +102,14 @@ TEXT_STYLES = {
     "footer": (13, QFont.Normal, "label_secondary", 0.0),
     "hint": (15, QFont.Normal, "label_secondary", -0.1),
     "segment": (12, QFont.Medium, "label_primary", 0.1),
-    "battery": (15, QFont.DemiBold, "label_primary", -0.1),
+    "battery": (15, QFont.Medium, "label_primary", -0.1),
+    "batteryCompact": (13, QFont.Normal, "label_secondary", 0.0),
     "batteryCaption": (12, QFont.Normal, "label_secondary", 0.1),
     "statusGrey": (15, QFont.Normal, "label_secondary", -0.1),
     "sheetTitle": (17, QFont.DemiBold, "label_primary", -0.2),
     "alertTitle": (17, QFont.DemiBold, "label_primary", -0.2),
     "alertMessage": (13, QFont.Normal, "label_primary", 0.0),
     "bigTitle": (28, QFont.Bold, "label_primary", -0.5),
-    "groupTitle": (20, QFont.Bold, "label_primary", -0.3),
     "pageTitle": (17, QFont.DemiBold, "label_primary", -0.2),
     "back": (17, QFont.Normal, "accent", -0.2),
     "button": (17, QFont.DemiBold, "#FFFFFF", -0.2),
@@ -158,18 +158,6 @@ def style_label(lbl: QWidget, style: str) -> None:
 
 
 # ----------------------------------------------------------------------------- per-widget QSS
-def qss_slider() -> str:
-    t = current()
-    return (f"QSlider::groove:horizontal {{ height: 4px; background: {css(t.fill)}; border-radius: 2px; }}"
-            f"QSlider::sub-page:horizontal {{ background: {t.accent}; border-radius: 2px; }}"
-            f"QSlider::handle:horizontal {{ background: white; border: 0.5px solid {css('#26000000')};"
-            f" width: 26px; height: 26px; margin: -11px 0; border-radius: 13px; }}"
-            f"QSlider::groove:vertical {{ width: 4px; background: {css(t.fill)}; border-radius: 2px; }}"
-            f"QSlider::add-page:vertical {{ background: {t.accent}; border-radius: 2px; }}"
-            f"QSlider::handle:vertical {{ background: white; border: 0.5px solid {css('#26000000')};"
-            f" width: 26px; height: 26px; margin: 0 -11px; border-radius: 13px; }}")
-
-
 def qss_lineedit() -> str:
     t = current()
     return (f"QLineEdit {{ background: {css(t.card_bg)}; color: {css(t.label_primary)}; border: none;"

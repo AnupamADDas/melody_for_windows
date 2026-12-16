@@ -8,7 +8,7 @@ from melody.models import _functions, whitelist_action_to_protocol
 
 from ..layout_rules import more_setting_items
 from ..strings import S, function_label, gesture_label, noise_cycle_tip, noise_mode_label
-from ..widgets import JumpRow, ProductImage, StaticRow, SwitchRow, button, label
+from ..widgets import JumpRow, ProductImage, SegmentedControl, StaticRow, SwitchRow, button, label
 from .base import Page
 
 
@@ -23,8 +23,24 @@ class ControlsPage(Page):
         st, model = self.st, self.model
         name = model.name
         current = {(k.side, k.action): k for k in st.key_functions if k.button == 1}
+        calls = model.function.get("callControl") or []
 
-        self.group_title(S("melody_ui_guide_not_in_call_state"))
+        tabs = []
+        if calls:
+            # two states of the same controls -> segmented control (not a second heading style)
+            tab = getattr(self, "_tab", 0)
+            seg = SegmentedControl([(S("melody_ui_guide_not_in_call_state"), None),
+                                    (S("melody_ui_guide_in_call_state"), None)], tab)
+            self.body.addWidget(seg)
+            tabs = [self.container(), self.container()]
+
+            def switch(i: int) -> None:
+                self._tab = i
+                for j, lay in enumerate(tabs):
+                    lay.parentWidget().setHidden(j != i)
+            seg.selected.connect(switch)
+            self.sink = tabs[0]
+
         for slot in model.controls:
             if slot.functions:
                 sec = self.section(gesture_label(slot.gesture))
@@ -47,14 +63,15 @@ class ControlsPage(Page):
                 sec = self.section(gesture_label(slot.gesture))
                 sec.add(StaticRow(function_label(k.function, name)))
 
-        calls = model.function.get("callControl") or []
         if calls:
-            self.group_title(S("melody_ui_guide_in_call_state"))
+            self.sink = tabs[1]
             sec = self.section()
             for c in calls:
                 fns = _functions(c.get("support", 0), name)
                 sec.add(StaticRow(gesture_label(whitelist_action_to_protocol(c.get("action", 0))),
                                   ", ".join(function_label(fn, name) for fn in fns)))
+            self.sink = None
+            switch(getattr(self, "_tab", 0))
 
     def cycle_summary(self) -> str:
         mask = self.st.noise.switch_mask

@@ -13,7 +13,7 @@ from typing import Callable, Optional
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QAbstractButton, QFrame, QHBoxLayout, QLabel, QSizePolicy, QSlider, QVBoxLayout, QWidget,
+    QAbstractButton, QAbstractSlider, QFrame, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from . import theme
@@ -93,17 +93,37 @@ class RoundedPanel(QFrame):
         p.drawRoundedRect(r, self.radius, self.radius)
 
 
+def fill_hairline(p: QPainter, dpr: float, x: float, y: float, length: float, color: QColor,
+                  vertical: bool = False) -> None:
+    """A separator exactly one *device* pixel thick at any display scale. A 1px logical line at
+    125% would cover 1 or 2 physical rows depending on where it lands (uneven separators); an
+    aliased fill 1 device px thick always covers exactly one pixel row/column."""
+    t = 1.0 / max(dpr, 1.0)
+    p.save()
+    p.setRenderHint(QPainter.Antialiasing, False)
+    p.fillRect(QRectF(x, y, t, length) if vertical else QRectF(x, y, length, t), color)
+    p.restore()
+
+
 class Hairline(QWidget):
     """Cell separator: inset from the leading edge, runs to the trailing edge (iOS)."""
 
-    def __init__(self, inset: int = 16) -> None:
+    def __init__(self, inset: int = 16, vertical: bool = False) -> None:
         super().__init__()
         self.inset = inset
-        self.setFixedHeight(1)
+        self.vertical = vertical
+        if vertical:
+            self.setFixedWidth(1)
+        else:
+            self.setFixedHeight(1)
 
     def paintEvent(self, _e) -> None:  # noqa: N802
         p = QPainter(self)
-        p.fillRect(self.rect().adjusted(self.inset, 0, 0, 0), theme.current().c("separator"))
+        c = theme.current().c("separator")
+        if self.vertical:
+            fill_hairline(p, self.devicePixelRatioF(), 0, self.inset, self.height() - self.inset, c, True)
+        else:
+            fill_hairline(p, self.devicePixelRatioF(), self.inset, 0, self.width() - self.inset, c)
 
 
 # =========================================================================== press feedback
@@ -350,15 +370,47 @@ class JumpRow(Row):
         self.chevron = _Chevron()
         self.h.addWidget(self.status, 0, Qt.AlignVCenter)
         self.h.addWidget(self.chevron, 0, Qt.AlignVCenter)
+        self._own_summary = bool(summary)
+        self._status_text = status or ""
+        self._stacked = False
         if not status:
             self.status.hide()
         if on_click:
             self.clicked.connect(on_click)
 
+    def set_summary(self, text: Optional[str]) -> None:
+        self._own_summary = bool(text)
+        super().set_summary(text)
+
     def set_status(self, text: Optional[str]) -> None:
-        if self.status.text() != (text or ""):
-            self.status.setText(text or "")
+        self._status_text = text or ""
+        if self._stacked:
+            self._stacked = False
+            Row.set_summary(self, None)
+        if self.status.text() != self._status_text:
+            self.status.setText(self._status_text)
         self.status.setVisible(bool(text))
+        self._fit()
+
+    def resizeEvent(self, e) -> None:  # noqa: N802
+        super().resizeEvent(e)
+        self._fit()
+
+    def _fit(self) -> None:
+        """iOS value cell: title and value side by side; if they don't fit, the value moves under
+        the title (instead of the title wrapping next to it)."""
+        if not self._status_text or self._own_summary:
+            return
+        m = self.h.contentsMargins()
+        need = (QFontMetricsCompat.width(self.title.font(), self.title.text())
+                + QFontMetricsCompat.width(self.status.font(), self._status_text)
+                + m.left() + m.right() + 3 * self.h.spacing() + self.chevron.width() + 8)
+        stacked = need > self.width()
+        if stacked == self._stacked:
+            return
+        self._stacked = stacked
+        self.status.setVisible(not stacked)
+        Row.set_summary(self, self._status_text if stacked else None)
 
 
 class SwitchRow(Row):
@@ -468,34 +520,128 @@ class InfoButton(QAbstractButton, _Pressable):
         p.drawText(QRectF(5, 5, 20, 20), Qt.AlignCenter, "i")
 
 
+class Slider(QAbstractSlider):
+    """UISlider: 4px track, tint fill from the minimum, 28px round white thumb with a soft shadow
+    (the same knob as the switch). Click anywhere to jump, then drag; the wheel is left to the
+    page so scrolling never changes a value by accident."""
+    R = 14.0  # thumb radius
+
+    def __init__(self, orientation=Qt.Horizontal) -> None:
+        super().__init__()
+        self.setOrientation(orientation)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self._grab = 0.0
+        if orientation == Qt.Horizontal:
+            self.setFixedHeight(32)
+        else:
+            self.setFixedWidth(32)
+
+    def _span(self) -> float:
+        length = self.width() if self.orientation() == Qt.Horizontal else self.height()
+        return max(1.0, length - 2 * self.R)
+
+    def _frac(self) -> float:
+        rng = self.maximum() - self.minimum()
+        return 0.0 if rng <= 0 else (self.sliderPosition() - self.minimum()) / rng
+
+    def _center(self) -> float:
+        """Thumb centre along the track (px)."""
+        if self.orientation() == Qt.Horizontal:
+            return self.R + self._frac() * self._span()
+        return self.R + (1.0 - self._frac()) * self._span()
+
+    def _value_at(self, pos: float) -> int:
+        f = (pos - self.R) / self._span()
+        if self.orientation() != Qt.Horizontal:
+            f = 1.0 - f
+        f = max(0.0, min(1.0, f))
+        return round(self.minimum() + f * (self.maximum() - self.minimum()))
+
+    def _pos(self, e) -> float:
+        pt = e.position()
+        return pt.x() if self.orientation() == Qt.Horizontal else pt.y()
+
+    def mousePressEvent(self, e) -> None:  # noqa: N802
+        if e.button() != Qt.LeftButton:
+            return
+        pos = self._pos(e)
+        self._grab = pos - self._center() if abs(pos - self._center()) <= self.R else 0.0
+        self.setSliderDown(True)
+        self.setSliderPosition(self._value_at(pos - self._grab))
+
+    def mouseMoveEvent(self, e) -> None:  # noqa: N802
+        if self.isSliderDown():
+            self.setSliderPosition(self._value_at(self._pos(e) - self._grab))
+
+    def mouseReleaseEvent(self, e) -> None:  # noqa: N802
+        if self.isSliderDown():
+            self.setSliderDown(False)
+
+    def wheelEvent(self, e) -> None:  # noqa: N802
+        e.ignore()
+
+    def paintEvent(self, _e) -> None:  # noqa: N802
+        t = theme.current()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        if not self.isEnabled():
+            p.setOpacity(0.4)
+        horiz = self.orientation() == Qt.Horizontal
+        c = self._center()
+        mid = (self.height() if horiz else self.width()) / 2
+        p.setPen(Qt.NoPen)
+        # the track runs edge to edge (aligned with the cell text); the thumb stays inside it
+        if horiz:
+            track = QRectF(2, mid - 2, self.width() - 4, 4)
+            fill = QRectF(2, mid - 2, c - 2, 4)
+            knob = QPointF(c, mid)
+        else:
+            track = QRectF(mid - 2, 2, 4, self.height() - 4)
+            fill = QRectF(mid - 2, c, 4, self.height() - 2 - c)
+            knob = QPointF(mid, c)
+        p.setBrush(t.c("fill"))
+        p.drawRoundedRect(track, 2, 2)
+        p.setBrush(QColor(t.accent))
+        p.drawRoundedRect(fill, 2, 2)
+        for dy, a in ((2.0, 16), (0.8, 26)):                     # soft shadow, like the switch knob
+            p.setBrush(QColor(0, 0, 0, a))
+            p.drawEllipse(knob + QPointF(0, dy), self.R, self.R)
+        p.setBrush(QColor("#FFFFFF"))
+        p.drawEllipse(knob, self.R - 0.5, self.R - 0.5)
+
+
 class SliderRow(QWidget):
     def __init__(self, title: Optional[str], minimum: int, maximum: int, value: int,
                  on_release: Callable[[int], None], fmt: Callable[[int], str] = str) -> None:
         super().__init__()
         v = QVBoxLayout(self)
-        v.setContentsMargins(16, 8, 16, 14)
-        top = QHBoxLayout()
+        v.setContentsMargins(16, 6, 16, 6)
+        v.setSpacing(2)
         if title:
-            top.addWidget(label(title, "rowSummary"))
-        top.addStretch(1)
-        self.value_lbl = label(fmt(value), "rowStatus")
-        top.addWidget(self.value_lbl)
-        v.addLayout(top)
-        self.slider = QSlider(Qt.Horizontal)
-        self.slider.setStyleSheet(theme.qss_slider())
+            v.addWidget(label(title, "rowSummary"))
+        line = QHBoxLayout()
+        line.setSpacing(12)
+        self.slider = Slider(Qt.Horizontal)
         self.slider.setRange(minimum, maximum)
         self.slider.setValue(value)
-        self.slider.setCursor(Qt.PointingHandCursor)
+        self.value_lbl = label(fmt(value), "rowStatus")
+        self.value_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.value_lbl.setMinimumWidth(QFontMetricsCompat.width(theme.text_font("rowStatus"), "-00"))
+        line.addWidget(self.slider, 1)
+        line.addWidget(self.value_lbl)
+        v.addLayout(line)
         self.slider.valueChanged.connect(lambda x: self.value_lbl.setText(fmt(x)))
         self.slider.sliderReleased.connect(lambda: on_release(self.slider.value()))
-        v.addWidget(self.slider)
+        self._fmt = fmt
 
     def set_value(self, value: int) -> None:
         if not self.slider.isSliderDown():
             self.slider.blockSignals(True)
             self.slider.setValue(value)
             self.slider.blockSignals(False)
-            self.value_lbl.setText(str(value))
+            self.slider.update()
+            self.value_lbl.setText(self._fmt(value))
 
 
 # =========================================================================== grouped list
@@ -661,11 +807,10 @@ class SegmentedControl(QWidget):
         p.drawRoundedRect(QRectF(self.rect()), rad, rad)
         sw = self._seg_w()
         # separators between unselected neighbours
-        p.setPen(QPen(t.c("separator"), 1))
         for i in range(1, len(self.items)):
             if abs(i - 0.5 - self._thumb.value) > 0.9:
-                x = 2 + i * sw
-                p.drawLine(QPointF(x, self.height() * 0.28), QPointF(x, self.height() * 0.72))
+                fill_hairline(p, self.devicePixelRatioF(), 2 + i * sw, self.height() * 0.28,
+                              self.height() * 0.44, t.c("separator"), vertical=True)
         # thumb
         if self._alpha.value > 0.01:
             p.setOpacity(p.opacity() * self._alpha.value)
@@ -737,15 +882,17 @@ class BatteryGlyph(QWidget):
 
 
 class BatterySlot(QWidget):
-    def __init__(self, icon: str) -> None:
+    def __init__(self, icon: str, compact: bool = False) -> None:
         super().__init__()
         self.icon = icon
+        self.style = "batteryCompact" if compact else "battery"
+        self.icon_px = 14 if compact else 16
         h = QHBoxLayout(self)
         h.setContentsMargins(0, 0, 0, 0)
-        h.setSpacing(6)
+        h.setSpacing(4 if compact else 6)
         self.icon_lbl = QLabel()
-        self.icon_lbl.setFixedSize(16, 16)
-        self.value = label("", "battery")
+        self.icon_lbl.setFixedSize(self.icon_px, self.icon_px)
+        self.value = label("", self.style)
         self.glyph = BatteryGlyph()
         h.addWidget(self.icon_lbl)
         h.addWidget(self.glyph)
@@ -760,8 +907,8 @@ class BatterySlot(QWidget):
             return
         self._icon_dark = t.dark
         self._last = None
-        self.icon_lbl.setPixmap(drawable_pixmap(self.icon, 16, t.label_secondary, True))
-        theme.style_label(self.value, "battery")
+        self.icon_lbl.setPixmap(drawable_pixmap(self.icon, self.icon_px, t.label_secondary, True))
+        theme.style_label(self.value, self.style)
 
     def update_value(self, level: Optional[int], charging: bool) -> None:
         key = (level, charging)
@@ -777,23 +924,25 @@ class BatterySlot(QWidget):
 
 
 class BatteryStrip(QWidget):
-    """Case / left / right battery, centred; or "Not connected"."""
+    """Case / left / right battery, centred; or "Not connected".
+    ``compact``: left-aligned, smaller secondary text (subtitle of a list row)."""
 
-    def __init__(self) -> None:
+    def __init__(self, compact: bool = False) -> None:
         super().__init__()
         h = QHBoxLayout(self)
         h.setContentsMargins(0, 0, 0, 0)
-        h.setSpacing(22)
-        h.addStretch(1)
-        self.slots = {1: BatterySlot("melody_ui_battery_left_icon_black"),
-                      2: BatterySlot("melody_ui_battery_right_icon_black"),
-                      3: BatterySlot("melody_ui_battery_box_icon_black")}
+        h.setSpacing(12 if compact else 22)
+        if not compact:
+            h.addStretch(1)
+        self.slots = {1: BatterySlot("melody_ui_battery_left_icon_black", compact),
+                      2: BatterySlot("melody_ui_battery_right_icon_black", compact),
+                      3: BatterySlot("melody_ui_battery_box_icon_black", compact)}
         for s in self.slots.values():
             h.addWidget(s)
         self.not_connected = label("", "statusGrey")
         h.addWidget(self.not_connected)
         h.addStretch(1)
-        self.setFixedHeight(26)
+        self.setFixedHeight(20 if compact else 26)
 
     def update_state(self, connected: bool, battery: dict, text_not_connected: str) -> None:
         for s in self.slots.values():
@@ -933,7 +1082,8 @@ class NavBar(QWidget):
                 p.fillRect(self.rect(), t.c("nav_material"))
             else:
                 p.fillRect(self.rect(), t.c("page_bg"))
-            p.fillRect(QRectF(0, self.height() - 0.5, self.width(), 0.5), t.c("separator"))
+            dpr = self.devicePixelRatioF()
+            fill_hairline(p, dpr, 0, self.height() - 1.0 / max(dpr, 1.0), self.width(), t.c("separator"))
             p.setOpacity(1.0)
         if self._title_alpha > 0.01 and self.text:
             p.setOpacity(self._title_alpha)

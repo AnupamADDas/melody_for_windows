@@ -43,9 +43,7 @@ class DeviceRow(JumpRow):
         self.h.setContentsMargins(12, 10, 16, 10)
         self.setMinimumHeight(72)
         if battery is not None:
-            strip = BatteryStrip()
-            strip.layout().setSpacing(14)
-            strip.layout().takeAt(0)                 # left-align (drop the leading stretch)
+            strip = BatteryStrip(compact=True)
             col = self.h.itemAt(1).layout()
             col.addWidget(strip)
             strip.update_state(True, battery, "")

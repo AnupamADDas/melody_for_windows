@@ -18,7 +18,7 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QScrollArea, QVBoxLayout, QWi
 from . import theme
 from .motion import Spring, VelocityTracker, project, reduced_motion, rubberband
 from .strings import S
-from .widgets import Card, ChoiceRow, RoundedPanel, button, label
+from .widgets import Card, ChoiceRow, Hairline, RoundedPanel, button, label
 
 
 class _Grabber(QWidget):
@@ -275,6 +275,7 @@ class OverlayHost(QWidget):
         if not footer:
             msg.hide()
         scroll.setWidget(inner)
+        inner.setAutoFillBackground(False)     # setWidget turns it on -> black band in the sheet
         scroll.setMinimumHeight(min(inner.sizeHint().height() + 4, 460))
         v.addWidget(scroll, 1)
         return panel, v, msg
@@ -357,10 +358,7 @@ class OverlayHost(QWidget):
             m.setContentsMargins(16, 0, 16, 0)
             v.addWidget(m)
         v.addSpacing(16)
-        line = QFrame()
-        line.setFixedHeight(1)
-        line.setStyleSheet(f"background: {theme.css(theme.current().separator)};")
-        v.addWidget(line)
+        v.addWidget(Hairline(0))
         row = QHBoxLayout()
         row.setSpacing(0)
 
@@ -375,10 +373,7 @@ class OverlayHost(QWidget):
         for b in (cancel, okb):
             b.setMinimumHeight(46)
         row.addWidget(cancel, 1)
-        sep = QFrame()
-        sep.setFixedWidth(1)
-        sep.setStyleSheet(f"background: {theme.css(theme.current().separator)};")
-        row.addWidget(sep)
+        row.addWidget(Hairline(0, vertical=True))
         row.addWidget(okb, 1)
         v.addLayout(row)
         self._open(panel, "alert")

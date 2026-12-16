@@ -175,12 +175,11 @@ class MainWindow(QMainWindow):
         self._spring.stop()
         self._settled()
 
-    def _prepare(self, page) -> QPixmap:
+    def _prepare(self, page, snapshot: bool = True) -> Optional[QPixmap]:
         page.setParent(self.host)
         page.setGeometry(self.host.rect())
         page.show()
-        page.layout().activate() if page.layout() else None
-        return page.grab()
+        return page.grab() if snapshot else None
 
     # ================================================================ navigation
     def push(self, page, animate: bool = True) -> None:
@@ -191,7 +190,7 @@ class MainWindow(QMainWindow):
         if old is not None:
             page.topbar.set_back_text(old.title_text or S("coui_toolbar_navigation_back"))
         old_pm = old.grab() if (animate and old is not None) else None
-        new_pm = self._prepare(page)
+        new_pm = self._prepare(page, snapshot=old_pm is not None)
         page.raise_()
         self.stack.append(page)
         if old is not None:

@@ -159,7 +159,9 @@ class Page(QWidget):
         self.setUpdatesEnabled(False)
         try:
             clear_layout(self.body)
+            self.sink = None
             self.build()
+            self.sink = None
             self._sig = self.signature()
         finally:
             self.setUpdatesEnabled(True)
@@ -176,17 +178,25 @@ class Page(QWidget):
         """Page became the top page."""
 
     # ---------------------------------------------------------------- helpers
+    def _sink(self):
+        """Layout that section()/hint() add to: the page body, or a container set via ``sink``."""
+        return getattr(self, "sink", None) or self.body
+
     def section(self, title: Optional[str] = None, action=None, footer: Optional[str] = None) -> Section:
         s = Section(title, action, footer)
-        self.body.addWidget(s)
+        self._sink().addWidget(s)
         return s
 
-    def group_title(self, text: str) -> None:
-        g = label(text, "groupTitle")
-        g.setContentsMargins(4, 6, 0, 0)
-        self.body.addWidget(g)
+    def container(self) -> QVBoxLayout:
+        """A body-level box spaced like the body (e.g. one tab of a segmented page)."""
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(self.body.spacing())
+        self.body.addWidget(w)
+        return lay
 
     def hint(self, text: str) -> None:
         h = label(text, "hint", wrap=True)
         h.setContentsMargins(16, 0, 16, 0)
-        self.body.addWidget(h)
+        self._sink().addWidget(h)

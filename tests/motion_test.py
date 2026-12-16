@@ -102,6 +102,29 @@ add((900, lambda: check("flicked sheet dismissed", not win.overlay.active and no
 add((200, lambda: QTest.mouseClick(win.top.findChild(SegmentedControl), Qt.LeftButton, Qt.NoModifier,
                                    QPoint(int(win.top.findChild(SegmentedControl).width() * 0.83), 30))))
 add((1500, lambda: check("segment click changed ANC mode", dev.state.noise.current_index == 2)))
+# 6. a widget deleted mid-animation must not stall other animations (this froze the UI)
+_owner = {}
+
+
+def _start_orphan():
+    from PySide6.QtCore import QObject
+    from gui.motion import Spring
+    _owner["obj"] = QObject()
+    _owner["dead"] = Spring(0.0, 1.0, 0.3, _owner["obj"])
+    _owner["live"] = Spring(0.0, 1.0, 0.3)
+    _owner["dead"].animate_to(1.0)
+    _owner["live"].animate_to(1.0)
+    _owner["obj"].deleteLater()          # the C++ spring dies while still registered
+
+
+add((200, _start_orphan))
+def _orphan_ok():
+    from gui.motion import _get_ticker
+    return (_owner["live"].value == 1.0 and not _owner["live"].running
+            and _owner["dead"] not in _get_ticker().springs)       # unregistered, not erroring each frame
+
+
+add((900, lambda: check("animations keep running after a widget is deleted mid-animation", _orphan_ok())))
 add((200, lambda: (print(f"{sum(r for _n, r in results)}/{len(results)} passed"), win.worker.shutdown(), app.quit())))
 
 steps = iter(plan)
