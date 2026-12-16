@@ -133,13 +133,36 @@ class NoiseControl(QWidget):
         self._child_row = None
         if spec:
             from ..widgets import Hairline
-            self.child.v.addWidget(Hairline())
+            line = Hairline()
+            self.child.v.addWidget(line)
             self._child_row = spec[1]()
             self.child.add(self._child_row)
             self._child_row.set_position(False, True)
+            # Widgets added to an already *visible* parent stay hidden until Qt's deferred show,
+            # and the layout ignores hidden widgets - measuring now would give 0 and the row would
+            # stay collapsed (switching Off -> Noise cancellation hid the level row). Both are
+            # parented here, so showing them is safe.
+            line.show()
+            self._child_row.show()
+            self.child.v.activate()
         self.child.setUpdatesEnabled(True)
-        target = self.child.sizeHint().height() if spec else 0
-        self._height.animate_to(float(target))
+        target = float(self.child.sizeHint().height()) if spec else 0.0
+        self._animate_height(target)
+
+    def _animate_height(self, target: float) -> None:
+        unlimited = 16777215                                   # QWIDGETSIZE_MAX
+
+        def settled() -> None:
+            # once open, let the row size itself (e.g. its value moving under the title)
+            if self._child_row is not None:
+                self.child_wrap.setMaximumHeight(unlimited)
+        if not self.isVisible():                               # off-screen: no animation
+            self._height.jump(target)
+            settled()
+            return
+        if not self._height.running:                           # start from the real height
+            self._height.jump(float(self.child_wrap.height()))
+        self._height.animate_to(target, done=settled)
 
     # ---------------------------------------------------------------- actions
     def pick(self, index: int, check_parent: bool = True) -> None:

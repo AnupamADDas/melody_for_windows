@@ -102,6 +102,19 @@ add((900, lambda: check("flicked sheet dismissed", not win.overlay.active and no
 add((200, lambda: QTest.mouseClick(win.top.findChild(SegmentedControl), Qt.LeftButton, Qt.NoModifier,
                                    QPoint(int(win.top.findChild(SegmentedControl).width() * 0.83), 30))))
 add((1500, lambda: check("segment click changed ANC mode", dev.state.noise.current_index == 2)))
+
+
+# 5b. switching back to Noise cancellation must reveal its level row (it stayed collapsed at 0 px)
+def _noise():
+    from gui.pages.detail import NoiseControl
+    return win.top.findChild(NoiseControl)
+
+
+add((100, lambda: QTest.mouseClick(_noise().seg, Qt.LeftButton, Qt.NoModifier,
+                                   QPoint(int(_noise().seg.width() * 0.17), 30))))
+add((1500, lambda: check("level row visible after switching to noise cancellation",
+                         _noise()._child_row is not None and _noise()._child_row.isVisible()
+                         and _noise().child_wrap.height() >= _noise()._child_row.height() > 20)))
 # 6. a widget deleted mid-animation must not stall other animations (this froze the UI)
 _owner = {}
 
