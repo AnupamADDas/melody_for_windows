@@ -1,4 +1,4 @@
-"""Measure transition smoothness (frames, frame gaps) and rebuild costs against the simulated device."""
+﻿"""Measure transition smoothness (frames, frame gaps) and rebuild costs against the simulated device."""
 import os
 import sys
 import time
@@ -36,9 +36,9 @@ win.auto_timer.stop()
 win.resize(440, 900)
 win.show()
 stamps = []
-win._anim.valueChanged.connect(lambda _v: stamps.append(time.perf_counter()))
+win._spring.valueChanged.connect(lambda _v: stamps.append(time.perf_counter()))
 ov_stamps = []
-win.overlay._fade.valueChanged.connect(lambda _v: ov_stamps.append(time.perf_counter()))
+win.overlay._pos.valueChanged.connect(lambda _v: ov_stamps.append(time.perf_counter()))
 
 
 def report(name, st):
@@ -49,6 +49,20 @@ def report(name, st):
     print(f"{name}: {len(st)} frames over {(st[-1] - st[0]) * 1000:.0f} ms, "
           f"avg gap {sum(gaps) / len(gaps):.1f} ms, worst {max(gaps):.1f} ms")
     st.clear()
+
+
+def run_plan(plan):
+    """Run (delay_ms, fn) steps strictly in order: each step schedules the next with a precise
+    timer, so long (coarse) timers cannot reorder steps."""
+    steps = iter(plan)
+
+    def nxt():
+        step = next(steps, None)
+        if step is None:
+            return
+        ms, fn = step
+        QTimer.singleShot(ms, lambda: (fn(), nxt()))
+    nxt()
 
 
 PROFILE = os.environ.get("PERF_PROFILE")
@@ -101,10 +115,7 @@ if os.environ.get("PERF_WINDOW"):
         (600, prof_stop),
         (100, lambda: (win.worker.shutdown(), app.quit())),
     ]
-    t = 0
-    for ms, fn in plan:
-        t += ms
-        QTimer.singleShot(t, fn)
+    run_plan(plan)
     app.exec()
     sys.exit(0)
 
@@ -118,16 +129,13 @@ plan = [
     (10, timed("open controls", lambda: win.open_page("controls"))),
     (600, lambda: report("push transition", stamps)),
     (10, timed("open sheet", lambda: win.top.choose_cycle())),
-    (600, lambda: report("sheet fade-in", ov_stamps)),
+    (600, lambda: report("sheet present", ov_stamps)),
     (10, win.overlay.close_overlay),
-    (600, lambda: report("sheet fade-out", ov_stamps)),
+    (600, lambda: report("sheet dismiss", ov_stamps)),
     (10, win.pop),
     (600, lambda: stamps.clear()),
     (10, timed("100 noise events (detail page)", lambda: [win.on_state("noise") for _ in range(100)])),
     (100, lambda: (win.worker.shutdown(), app.quit())),
 ]
-t = 0
-for ms, fn in plan:
-    t += ms
-    QTimer.singleShot(t, fn)
+run_plan(plan)
 app.exec()

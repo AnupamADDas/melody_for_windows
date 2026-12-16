@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import QHBoxLayout, QPushButton, QWidget
 
 from melody import protocol as P
 from melody.models import _functions, whitelist_action_to_protocol
@@ -13,17 +12,6 @@ from ..widgets import JumpRow, ProductImage, StaticRow, SwitchRow, button, label
 from .base import Page
 
 
-def _button(text: str, cb, enabled: bool = True) -> QWidget:
-    btn = button(text)
-    btn.setEnabled(enabled)
-    btn.clicked.connect(cb)
-    wrap = QWidget()
-    h = QHBoxLayout(wrap)
-    h.setContentsMargins(16, 12, 16, 0)
-    h.addWidget(btn)
-    return wrap
-
-
 # =========================================================================== controls
 class ControlsPage(Page):
     def signature(self):
@@ -31,15 +19,15 @@ class ControlsPage(Page):
             self.st.noise.switch_mask
 
     def build(self) -> None:
-        self.topbar.title.setText(S("melody_ui_earphone_controls_title"))
+        self.set_title(S("melody_ui_earphone_controls_title"))
         st, model = self.st, self.model
         name = model.name
         current = {(k.side, k.action): k for k in st.key_functions if k.button == 1}
 
         self.group_title(S("melody_ui_guide_not_in_call_state"))
         for slot in model.controls:
-            sec = self.section(gesture_label(slot.gesture))
             if slot.functions:
+                sec = self.section(gesture_label(slot.gesture))
                 sides = (P.LEFT, P.RIGHT) if slot.ear == 2 and not slot.show_ear else (P.BOTH,)
                 for side in sides:
                     k = current.get((side, slot.gesture)) or current.get((P.LEFT, slot.gesture))
@@ -50,9 +38,13 @@ class ControlsPage(Page):
                 continue
             k = current.get((P.LEFT, slot.gesture))
             if k is None or k.function == 8:   # key_long_click_noise: which modes touch-and-hold cycles
-                sec.add(JumpRow(S("melody_ui_earphone_sound_noise_switch"), self.cycle_summary(),
+                mask = st.noise.switch_mask or 0
+                count = sum(1 for m in model.noise_modes if mask >> m.index & 1)
+                sec = self.section(gesture_label(slot.gesture), footer=noise_cycle_tip(count))
+                sec.add(JumpRow(S("melody_ui_earphone_sound_noise_switch"), None, self.cycle_summary(),
                                 on_click=self.choose_cycle))
             else:
+                sec = self.section(gesture_label(slot.gesture))
                 sec.add(StaticRow(function_label(k.function, name)))
 
         calls = model.function.get("callControl") or []
@@ -64,19 +56,17 @@ class ControlsPage(Page):
                 sec.add(StaticRow(gesture_label(whitelist_action_to_protocol(c.get("action", 0))),
                                   ", ".join(function_label(fn, name) for fn in fns)))
 
-    def _cycle_modes(self):
-        return self.model.noise_modes
-
     def cycle_summary(self) -> str:
         mask = self.st.noise.switch_mask
         if mask is None:
             return ""
-        return ", ".join(noise_mode_label(m.mode_type) for m in self._cycle_modes() if mask >> m.index & 1)
+        return ", ".join(noise_mode_label(m.mode_type) for m in self.model.noise_modes if mask >> m.index & 1)
 
     def choose_cycle(self) -> None:
+        modes = self.model.noise_modes
         mask = self.st.noise.switch_mask or 0
-        opts = [(noise_mode_label(m.mode_type), None, m.index) for m in self._cycle_modes()]
-        sel = {m.index for m in self._cycle_modes() if mask >> m.index & 1}
+        opts = [(noise_mode_label(m.mode_type), None, m.index) for m in modes]
+        sel = {m.index for m in modes if mask >> m.index & 1}
         self.app.overlay.multi_choice(
             S("melody_ui_earphone_sound_noise_switch"), opts, sel,
             lambda chosen: self.run(self.dev.set_noise_cycle(sum(1 << i for i in chosen))),
@@ -101,12 +91,10 @@ class MultiConnectPage(Page):
         return bool(st.features.get(17)), tuple((e.address, e.name, e.state, e.is_current) for e in st.multi_connect)
 
     def build(self) -> None:
-        self.topbar.title.setText(S("melody_ui_multiple_devices_conenct_title"))
+        self.set_title(S("melody_ui_multiple_devices_conenct_title"))
         st = self.st
-        self.body.addWidget(ProductImage())
-        sec = self.section()
-        self.switch = SwitchRow(S("melody_ui_multiple_devices_conenct_title"),
-                                S("melody_common_multi_connect_switch_summary"), bool(st.features.get(17)))
+        sec = self.section(footer=S("melody_common_multi_connect_switch_summary"))
+        self.switch = SwitchRow(S("melody_ui_multiple_devices_conenct_title"), None, bool(st.features.get(17)))
         self.switch.toggled.connect(self.toggle)
         sec.add(self.switch)
         if st.multi_connect:
@@ -138,12 +126,16 @@ class FindPage(Page):
 
     def build(self) -> None:
         st = self.st
-        self.topbar.title.setText(S("melody_ui_find_device_title"))
+        self.set_title(S("melody_ui_find_device_title"))
         self.body.addWidget(ProductImage())
-        sec = self.section(S("melody_ui_find_device_bluetooth_headset_device"))
-        sec.add(StaticRow(st.name or self.model.name, S("melody_ui_find_device_play_the_headset_sound")))
-        self.body.addWidget(_button(S("melody_ui_find_device_stop_play_voice" if st.finding
-                                      else "melody_ui_find_device_play_voice"), self.toggle, st.connected))
+        sec = self.section(S("melody_ui_find_device_bluetooth_headset_device"),
+                           footer=S("melody_ui_find_device_play_the_headset_sound"))
+        sec.add(StaticRow(st.name or self.model.name))
+        b = button(S("melody_ui_find_device_stop_play_voice" if st.finding else "melody_ui_find_device_play_voice"),
+                   "destructive" if st.finding else "filled")
+        b.setEnabled(st.connected)
+        b.clicked.connect(self.toggle)
+        self.body.addWidget(b)
 
     def toggle(self) -> None:
         st = self.st
@@ -163,26 +155,25 @@ class MoreSettingsPage(Page):
         return tuple(more_setting_items(self.model, self.st)), f.get(4), f.get(55)
 
     def build(self) -> None:
-        self.topbar.title.setText(S("melody_ui_more_setting_title"))
+        self.set_title(S("melody_ui_more_setting_title"))
         st, f, dev = self.st, self.model.function, self.dev
-        sec = self.section()
 
-        def switch(fid: int, title: str, summary: str) -> SwitchRow:
-            row = SwitchRow(title, summary, bool(st.features.get(fid)))
+        def switch(fid: int, title: str, footer: str) -> None:
+            row = SwitchRow(title, None, bool(st.features.get(fid)))
             row.toggled.connect(lambda on: self.run(dev.set_feature(fid, on), then=lambda *_: self.on_state("features")))
-            return row
+            self.section(footer=footer).add(row)
 
         for item in more_setting_items(self.model, st):
             if item == "SmartPlayItem":
                 v2 = f.get("wearDetection") == 2
-                sec.add(switch(4, S("melody_ui_wear_detection_title" if v2 else "melody_ui_wear_detection_smart_pause_title"),
-                               S("melody_ui_wear_detection_smart_pause_summary2" if v2
-                                 else "melody_ui_wear_detection_smart_pause_summary")))
+                switch(4, S("melody_ui_wear_detection_title" if v2 else "melody_ui_wear_detection_smart_pause_title"),
+                       S("melody_ui_wear_detection_smart_pause_summary2" if v2
+                         else "melody_ui_wear_detection_smart_pause_summary"))
             elif item == "SwiftPairItem":
-                sec.add(switch(55, S("melody_ui_swift_pair_switch_title"), S("melody_ui_swift_pair_switch_summary")))
+                switch(55, S("melody_ui_swift_pair_switch_title"), S("melody_ui_swift_pair_switch_summary"))
             elif item == "FitDetectionItem":
-                sec.add(JumpRow(S("melody_ui_fit_detection_title"), S("melody_ui_fit_detection_summary"),
-                                on_click=lambda: self.app.open_page("fit")))
+                self.section(footer=S("melody_ui_fit_detection_summary")).add(
+                    JumpRow(S("melody_ui_fit_detection_title"), on_click=lambda: self.app.open_page("fit")))
 
 
 # =========================================================================== fit test
@@ -202,21 +193,22 @@ class FitTestPage(Page):
 
     def build(self) -> None:
         st = self.st
-        self.topbar.title.setText(S("melody_ui_fit_detection_title"))
+        self.set_title(S("melody_ui_fit_detection_title"))
         self.body.addWidget(ProductImage())
         res = st.fit
         if res and not st.fit_running:
             good = res.get(P.LEFT) == 1 and res.get(P.RIGHT) == 1
             big = label(S("melody_ui_fit_detection_result_good_title" if good
-                          else "melody_ui_fit_detection_result_no_good_title"), "bigTitle", wrap=True)
+                          else "melody_ui_fit_detection_result_no_good_title"), "title2", wrap=True)
             big.setAlignment(Qt.AlignHCenter)
             self.body.addWidget(big)
+            footer = None
             if not good:
                 bad = [s for s in (P.LEFT, P.RIGHT) if res.get(s) != 1]
                 who = S("melody_ui_fit_detection_both_device") if len(bad) == 2 else \
                     S("melody_ui_fit_detection_left_device" if bad[0] == P.LEFT else "melody_ui_fit_detection_right_device")
-                self.hint(S("melody_ui_fit_detection_result_no_good_tips", who))
-            sec = self.section()
+                footer = S("melody_ui_fit_detection_result_no_good_tips", who)
+            sec = self.section(footer=footer)
             for side, res_name in ((P.LEFT, "melody_ui_function_device_left"), (P.RIGHT, "melody_ui_function_device_right")):
                 sec.add(StaticRow(S(res_name), S(self.RESULT_RES.get(res.get(side), "melody_ui_fit_detection_fail"))))
         elif self.failed:
@@ -226,7 +218,10 @@ class FitTestPage(Page):
         running = st.fit_running
         text = S("melody_ui_fit_detection_btn_detecting" if running else
                  "melody_ui_fit_detection_redo" if (res or self.failed) else "melody_ui_fit_detection_btn_start")
-        self.body.addWidget(_button(text, self.start, not running and st.connected))
+        b = button(text)
+        b.setEnabled(not running and st.connected)
+        b.clicked.connect(self.start)
+        self.body.addWidget(b)
         if running:
             self.hint(S("melody_ui_fit_detection_btn_detecting_tips"))
 

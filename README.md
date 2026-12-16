@@ -8,9 +8,12 @@ Verified end to end against a **OnePlus Nord Buds 3 Pro** (firmware 155/155/100)
 
 ## The UI
 
-The UI is a rebuild of HeyMelody's device page, matched against the decompiled app:
-- **Look:** the original ColorOS (COUI) tokens for light and dark mode, plus the app's own icons
-  and English strings (both extracted from the APK).
+The UI shows HeyMelody's device page in an Apple-style (iOS Settings) design. What appears and
+in which order still comes from the decompiled app:
+- **Look:** inset-grouped sections with uppercase headers and footers, iOS system colours for
+  light and dark mode, Segoe UI Variable at optical sizes with size-specific tracking, large
+  titles that hand over to a translucent, blurred navigation bar, and the app's own icons and
+  English strings (both extracted from the APK).
 - **Layout:** the same card order and display rules as `DetailMainRecyclerViewManager`.
 - **Driven by the device:** which cards and rows appear is decided by the model's config entry, the
   earbuds' capability bitmap and the live feature switches. Each model shows only what it
@@ -23,7 +26,7 @@ The UI is a rebuild of HeyMelody's device page, matched against the decompiled a
 | Page | Contents |
 |---|---|
 | My devices | Paired OnePlus/OPPO earbuds; opens the last one used and connects to it automatically when Windows connects. |
-| Device page | Header with name, battery for case/L/R (charging bolt, low-battery bar) and product image. Noise control with 56 px mode buttons; the ANC-level row opens the "Noise control mode" sheet (Auto/High/Moderate/Low, with the level Auto picked). Dual connection, spatial audio, equalizer, earbud controls, game mode, find my earbuds, more settings, firmware version and Disconnect. |
+| Device page | Header with name, battery for case/L/R (charging bolt, low-battery bar) and product image. Noise control as a segmented control (click, or drag and flick the thumb); the ANC-level row opens the "Noise control mode" sheet (Auto/High/Moderate/Low, with the level Auto picked). Dual connection, spatial audio, equalizer, earbud controls, game mode, find my earbuds, more settings, firmware version and Disconnect. |
 | Equalizer | Recommended presets, BassWave™ switch and slider, custom EQs, and **Add equalizer**. |
 | Custom EQ editor | Per-band sliders; edits preview live on the earbuds. Save, rename or delete. |
 | Earbud controls | Per-gesture, per-ear function pickers, limited to the options the model allows. The touch-and-hold noise cycle is a multi-select (at least 2 modes). Call controls are shown too. |
@@ -31,15 +34,35 @@ The UI is a rebuild of HeyMelody's device page, matched against the decompiled a
 | More settings | Auto play/pause (in-ear detection), Windows Swift Pair, the earbud fit test (Good/Average/Poor per ear) and power-saving mode, each shown only when supported. |
 | Find my earbuds | Play/stop the tone, with the original in-ear warning. |
 
-Also: animated page transitions, bottom sheets and switches; a tray icon with battery level and
-quick noise-mode switching; Esc or the mouse back button goes back.
+Also: a tray icon with battery level and quick noise-mode switching; Esc, the mouse back button
+or a swipe from the left edge goes back.
+
+## Motion
+
+All motion runs on springs (`gui/motion.py`: damping ratio + response, like SwiftUI), so every
+animation can be interrupted and retargeted from where it is without a jump in velocity.
+- **Navigation:** pushed pages slide in over the old one, which moves back 30% and dims. Going
+  back during a push reverses the same motion. Dragging from the left edge pops the page 1:1
+  with the pointer; on release the flick is projected forward to decide between finishing and
+  cancelling, and the spring continues at the pointer's speed.
+- **Sheets:** pickers open as card sheets. The page behind recedes (scaled, rounded, dimmed).
+  Drag the grabber down to dismiss: the sheet follows the pointer, rubber-bands upward, and
+  dismisses or snaps back depending on the projected landing point.
+- **Alerts** scale from 1.15 to 1.0 while fading in; toasts drop in as a HUD capsule.
+- **Controls:** switches, the segmented control and buttons react on press (stretch, shrink,
+  highlight) and settle on springs.
+- **Reduced motion:** when Windows "Animation effects" is off, slides and scales are skipped
+  and state changes are instant.
 
 ## Rendering notes
 
 - **No app-wide Qt stylesheet.** Labels take their font and colours from the palette. Cards,
   sheets and dividers paint themselves. Only buttons, sliders, the text field and scrollbars get
   a small per-widget stylesheet.
-- **Page transitions** slide two cached snapshots on one layer.
+- **Page transitions** move two cached snapshots on one layer (two blits per frame); measured
+  frame gaps stay at ~8 ms (`tests/perf_probe.py`).
+- **Navigation-bar blur** blurs only the strip under the bar, and only when the scroll position
+  changes.
 - **Sheets and dialogs** draw over a snapshot of the window, so live pages don't repaint during
   animations.
 - **Device events** go only to the visible page. Rows update in place, and a page rebuilds only
@@ -105,16 +128,19 @@ melody/protocol.py       command ids, capability map, payload parsers/encoders
 melody/notifications.py  device→host events (0x0204), pushes (0x05xx), device requests
 melody/models.py         decrypted-whitelist lookup (ANC/EQ indices, gestures, features)
 melody/device.py         high-level device: init sync, state, setters
-gui/theme.py             COUI light/dark tokens, palette-based text styles, follows Windows theme
+gui/theme.py             iOS-style light/dark tokens, type scale, palette-based text styles,
+                         follows Windows theme
+gui/motion.py            springs, momentum projection, rubber-banding, velocity, reduced motion
 gui/layout_rules.py      which cards/rows appear (port of DetailMainRecyclerViewManager)
-gui/widgets.py           cards, jump/switch/choice rows, animated switch, mode buttons, battery strip
-gui/overlay.py           bottom sheets, dialogs, toasts (drawn over a window snapshot)
+gui/widgets.py           grouped sections, rows, switch, segmented control, nav bar, battery strip
+gui/overlay.py           card sheets (drag to dismiss), alerts, toast (drawn over a window snapshot)
 gui/pages/               home, detail, equalizer + custom EQ editor, controls, dual connection,
                          find, more settings, fit test
-gui/main_window.py       navigation stack + slide transitions, tray, auto-connect
+gui/main_window.py       navigation stack, spring transitions, edge swipe-back, tray, auto-connect
 tests/ui_demo.py         drives the whole UI against a simulated Nord Buds 3 Pro (screenshots)
 tests/ui_live.py         read-only UI walk-through against real earbuds
 tests/perf_probe.py      page-build times and animation frame timing
+tests/motion_test.py     interrupted push, swipe-back, sheet drag/flick, segmented control
 tools/raw_console.py     send raw commands:  raw_console.py <MAC> 0106 "010C 0101"
 tools/live_check.py      dump everything the client reads from a device
 tools/probe_devices.py   list paired devices + RFCOMM services

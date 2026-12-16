@@ -1,18 +1,22 @@
-"""Main window: page navigation, overlays, tray and auto-connect.
+﻿"""Main window: navigation stack, overlays, tray and auto-connect.
 
-Smoothness:
-  * page transitions slide two cached snapshots on one opaque layer (2 blits per frame) instead
-    of moving live widget trees;
-  * device events go only to the visible page - hidden pages are marked dirty and refresh when
-    they come back;
-  * the tray menu/icon is rebuilt only when what it shows actually changes.
+Navigation follows UINavigationController:
+  * push/pop are springs (damping 1.0, response 0.4) driving a snapshot layer - the incoming
+    page slides over, the outgoing one moves back 30% and dims;
+  * transitions are interruptible: "back" during a push reverses the same motion from where it
+    is, keeping its velocity (no jump);
+  * interactive edge swipe: drag from the left edge to go back. The page tracks 1:1; on release
+    the flick is projected and the transition completes or cancels with the finger's velocity;
+  * Windows "Animation effects" off -> no slides (instant change).
+Device events go only to the visible page; hidden pages refresh when they come back.
 """
 from __future__ import annotations
 
+import logging
 import time
-from typing import Optional
+from typing import Callable, Optional
 
-from PySide6.QtCore import QEasingCurve, QRectF, QSettings, Qt, QTimer, QVariantAnimation
+from PySide6.QtCore import QEvent, QRectF, QSettings, Qt, QTimer
 from PySide6.QtGui import QAction, QCloseEvent, QColor, QLinearGradient, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMainWindow, QMenu, QSystemTrayIcon, QWidget
 
@@ -21,6 +25,7 @@ from melody.models import ModelCatalog
 
 from . import theme
 from .icons import app_icon, battery_icon
+from .motion import Spring, VelocityTracker, project
 from .overlay import OverlayHost, Toast
 from .pages.detail import DetailPage
 from .pages.equalizer import CustomEqPage, EqualizerPage
@@ -31,31 +36,33 @@ from .worker import Worker
 
 PAGES = {"equalizer": EqualizerPage, "custom_eq": CustomEqPage, "controls": ControlsPage, "multi": MultiConnectPage,
          "find": FindPage, "more": MoreSettingsPage, "fit": FitTestPage}
+EDGE = 22   # px from the left edge that starts a swipe-back
+log = logging.getLogger(__name__)
 
 
 class SlideLayer(QWidget):
-    """Opaque layer that animates a page transition from two snapshots."""
+    """Opaque layer drawing a navigation transition from two snapshots.
+    ``p`` = presence of the upper page: 1 fully shown, 0 slid off to the right."""
 
-    def __init__(self, parent: QWidget, below: QPixmap, above: QPixmap, forward: bool) -> None:
+    def __init__(self, parent: QWidget, below: QPixmap, above: QPixmap) -> None:
         super().__init__(parent)
         self.setAttribute(Qt.WA_OpaquePaintEvent, True)
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
-        self.below, self.above, self.forward = below, above, forward
+        self.below, self.above = below, above
         self.p = 0.0
         self.setGeometry(parent.rect())
 
     def paintEvent(self, _e) -> None:  # noqa: N802
         w = self.width()
         p = QPainter(self)
-        k = self.p if self.forward else 1.0 - self.p   # 0 = "above" off-screen right, 1 = in place
-        p.drawPixmap(int(-w * 0.25 * k), 0, self.below)
-        dim = QColor(0, 0, 0, int(40 * k))
-        p.fillRect(self.rect(), dim)
+        k = max(-0.05, min(1.05, self.p))
+        p.drawPixmap(int(-w * 0.3 * k), 0, self.below)
+        p.fillRect(self.rect(), QColor(0, 0, 0, int(28 * max(0.0, min(1.0, k)))))
         x = int(w * (1.0 - k))
-        grad = QLinearGradient(x - 16, 0, x, 0)
+        grad = QLinearGradient(x - 14, 0, x, 0)
         grad.setColorAt(0, QColor(0, 0, 0, 0))
-        grad.setColorAt(1, QColor(0, 0, 0, int(35 * min(1.0, k * 3))))
-        p.fillRect(QRectF(x - 16, 0, 16, self.height()), grad)
+        grad.setColorAt(1, QColor(0, 0, 0, int(30 * max(0.0, min(1.0, k * 2)))))
+        p.fillRect(QRectF(x - 14, 0, 14, self.height()), grad)
         p.drawPixmap(x, 0, self.above)
 
 
@@ -81,13 +88,13 @@ class MainWindow(QMainWindow):
         self.overlay = OverlayHost(self.host)
         self._toast = Toast(self.host)
         self._layer: Optional[SlideLayer] = None
-        self._anim = QVariantAnimation(self)
-        self._anim.setDuration(250)
-        self._anim.setEasingCurve(QEasingCurve.OutCubic)
-        self._anim.setStartValue(0.0)
-        self._anim.setEndValue(1.0)
-        self._anim.valueChanged.connect(self._on_anim)
-        self._anim.finished.connect(self._end_transition)
+        self._kind = ""                       # "push" | "pop" | "swipe"
+        self._done: Optional[Callable[[], None]] = None
+        self._spring = Spring(0.0, 1.0, 0.4, self)
+        self._spring.valueChanged.connect(self._on_progress)
+        self._swipe: Optional[dict] = None
+        self._vt = VelocityTracker()
+        QApplication.instance().installEventFilter(self)
 
         theme.manager.changed.connect(self.on_theme)
         self.apply_stylesheet()
@@ -119,49 +126,70 @@ class MainWindow(QMainWindow):
             self.open_device(address, name, connect=False, animate=False)
         self.worker.scan()
 
-    # ================================================================ transitions
+    # ================================================================ transition engine
     @property
     def top(self):
         return self.stack[-1]
 
     def resizeEvent(self, e) -> None:  # noqa: N802
         super().resizeEvent(e)
+        self._finish_transition()
         for p in self.stack:
             p.setGeometry(self.host.rect())
-        if self._layer is not None:
-            self._end_transition()
 
-    def _on_anim(self, v) -> None:
+    def _on_progress(self, v: float) -> None:
         if self._layer is not None:
-            self._layer.p = float(v)
+            self._layer.p = v
             self._layer.update()
 
-    def _end_transition(self) -> None:
-        self._anim.stop()
+    def _start_layer(self, below: QPixmap, above: QPixmap, p0: float, kind: str) -> None:
+        self._finish_transition()
+        self._layer = SlideLayer(self.host, below, above)
+        self._layer.p = p0
+        self._layer.show()
+        self._layer.raise_()
+        self._toast.raise_()
+        self.overlay.raise_()
+        self._kind = kind
+        self._spring.jump(p0)
+
+    def _run(self, target: float, velocity: Optional[float] = None, done: Optional[Callable[[], None]] = None,
+             damping: float = 1.0) -> None:
+        self._done = done
+        self._spring.configure(damping, 0.4).animate_to(target, velocity=velocity, done=self._settled)
+
+    def _settled(self) -> None:
+        done, self._done = self._done, None
         if self._layer is not None:
             self._layer.hide()
             self._layer.deleteLater()
             self._layer = None
+        self._kind = ""
+        if done:
+            done()
 
-    def _transition(self, below: QPixmap, above: QPixmap, forward: bool) -> None:
-        self._end_transition()
-        self._layer = SlideLayer(self.host, below, above, forward)
-        self._layer.show()
-        self._layer.raise_()
-        self._toast.raise_()
-        self._anim.start()
+    def _finish_transition(self) -> None:
+        """Jump any running transition to its end state."""
+        if self._layer is None:
+            return
+        self._spring.stop()
+        self._settled()
 
     def _prepare(self, page) -> QPixmap:
         page.setParent(self.host)
         page.setGeometry(self.host.rect())
         page.show()
-        page.layout().activate()
+        page.layout().activate() if page.layout() else None
         return page.grab()
 
+    # ================================================================ navigation
     def push(self, page, animate: bool = True) -> None:
         if self.overlay.active:
             self.overlay.close_overlay()
+        self._finish_transition()
         old = self.stack[-1] if self.stack else None
+        if old is not None:
+            page.topbar.set_back_text(old.title_text or S("coui_toolbar_navigation_back"))
         old_pm = old.grab() if (animate and old is not None) else None
         new_pm = self._prepare(page)
         page.raise_()
@@ -169,29 +197,44 @@ class MainWindow(QMainWindow):
         if old is not None:
             old.hide()
         if old_pm is not None:
-            self._transition(old_pm, new_pm, forward=True)
-        self.overlay.raise_()
+            self._start_layer(old_pm, new_pm, 0.0, "push")
+            self._run(1.0)
         page.on_show()
 
     def pop(self) -> None:
         if self.overlay.active:
             self.overlay.close_overlay()
             return
-        if len(self.stack) <= 1:
+        if len(self.stack) <= 1 or self._swipe is not None:
             return
+        if self._layer is not None and self._kind == "push":
+            # interrupted push: reverse the same motion from where it is, keeping its velocity
+            page = self.stack.pop()
+            under = self.top
+            page.hide()
+            under.show()
+            self._kind = "pop"
+            self._run(0.0, velocity=self._spring.velocity, done=lambda: self._popped(page, under))
+            return
+        self._finish_transition()
         page = self.stack.pop()
         under = self.top
-        if under.dirty:
-            under.dirty = False
-            under.on_state("all")
+        self._refresh(under)
         page_pm = page.grab()
         under_pm = self._prepare(under)
         page.hide()
+        self._start_layer(under_pm, page_pm, 1.0, "pop")
+        self._run(0.0, done=lambda: self._popped(page, under))
+
+    def _popped(self, page, under) -> None:
         if page is not self.home:
             page.deleteLater()
-        self._transition(under_pm, page_pm, forward=False)
-        self.overlay.raise_()
         under.on_show()
+
+    def _refresh(self, page) -> None:
+        if page.dirty:
+            page.dirty = False
+            page.on_state("all")
 
     def open_page(self, name: str, **kw) -> None:
         page = PAGES[name](self, **kw)
@@ -199,8 +242,70 @@ class MainWindow(QMainWindow):
         self.push(page)
 
     def go_home(self) -> None:
+        self._finish_transition()
         while len(self.stack) > 1:
-            self.pop()
+            p = self.stack.pop()
+            p.hide()
+            p.deleteLater()
+        self.home.show()
+        self._refresh(self.home)
+        self.home.on_show()
+
+    # ================================================================ edge swipe back
+    def eventFilter(self, obj, e) -> bool:  # noqa: N802
+        t = e.type()
+        if t not in (QEvent.MouseButtonPress, QEvent.MouseMove, QEvent.MouseButtonRelease):
+            return False
+        if self._swipe is None:
+            if t != QEvent.MouseButtonPress or e.button() != Qt.LeftButton or len(self.stack) <= 1:
+                return False
+            if self.overlay.isVisible() or self._layer is not None or not isinstance(obj, QWidget):
+                return False
+            if not (obj is self.host or self.host.isAncestorOf(obj)):
+                return False
+            pos = self.host.mapFromGlobal(e.globalPosition().toPoint())
+            if pos.x() > EDGE or pos.y() < 0:
+                return False
+            self._swipe_begin(pos.x())
+            return True
+        x = self.host.mapFromGlobal(e.globalPosition().toPoint()).x()
+        if t == QEvent.MouseMove:
+            self._swipe_move(x)
+        elif t == QEvent.MouseButtonRelease:
+            self._swipe_end(x)
+        return True
+
+    def _swipe_begin(self, x: float) -> None:
+        page = self.top
+        under = self.stack[-2]
+        self._refresh(under)
+        page_pm = page.grab()
+        under_pm = self._prepare(under)
+        page.hide()
+        self._start_layer(under_pm, page_pm, 1.0, "swipe")
+        self._swipe = {"x0": x, "page": page, "under": under}
+        self._vt.reset(x)
+
+    def _swipe_move(self, x: float) -> None:
+        dx = max(0.0, x - self._swipe["x0"])
+        self._vt.add(x)
+        self._spring.jump(1.0 - dx / max(1, self.host.width()))       # 1:1 with the pointer
+
+    def _swipe_end(self, x: float) -> None:
+        s, self._swipe = self._swipe, None
+        w = max(1, self.host.width())
+        dx = max(0.0, x - s["x0"])
+        v = self._vt.velocity()
+        page, under = s["page"], s["under"]
+        log.debug("swipe end dx=%.0f v=%.0f projected=%.0f width=%d", dx, v, dx + project(v), w)
+        if dx + project(v) > w * 0.5:
+            self.stack.remove(page)
+            self._run(0.0, velocity=-v / w, done=lambda: self._popped(page, under))
+        else:
+            def cancel() -> None:
+                under.hide()
+                page.show()
+            self._run(1.0, velocity=-v / w, done=cancel, damping=0.9)
 
     def open_device(self, address: str, name: str, connect: bool = True, animate: bool = True) -> None:
         dev = self.worker.device
@@ -211,10 +316,12 @@ class MainWindow(QMainWindow):
         if not (dev.state.connected and dev.state.address == address):
             dev.state.address, dev.state.name = address, name
             dev.model = self.catalog.lookup(name=name)
+        self._finish_transition()
         while len(self.stack) > 1:
             p = self.stack.pop()
             p.hide()
             p.deleteLater()
+        self.home.show()
         page = DetailPage(self)
         page.rebuild()
         self.push(page, animate)

@@ -1,20 +1,20 @@
-"""Device detail page (DetailMainActivity): header + dynamic cards."""
+"""Device page: large-title device name, hero image + battery, inset-grouped settings."""
 from __future__ import annotations
 
 from typing import Callable, Optional
 
-from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt
-from PySide6.QtWidgets import QHBoxLayout, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 
 from melody import protocol as P
 from melody.models import NoiseMode
 
 from ..layout_rules import build_sections
+from ..motion import Spring
 from ..strings import (
     S, eq_name, eq_summary, eq_title, noise_level_label, noise_mode_icon, noise_mode_label, spatial_title,
 )
 from ..widgets import (
-    BatteryStrip, Card, DangerRow, button, JumpRow, ModeButton, ProductImage, StaticRow, SwitchRow, label,
+    BatteryStrip, Card, DangerRow, JumpRow, ProductImage, SegmentedControl, StaticRow, SwitchRow, button,
 )
 from .base import Page, clear_layout
 
@@ -23,33 +23,33 @@ UI_ORDER_V1 = [4, 3, 5, 10, 1, 2, 6]
 UI_ORDER_V2 = [4, 3, 5, 10, 2, 6, 1]
 
 
-# =========================================================================== noise widget
+# =========================================================================== noise control
 class NoiseControl(QWidget):
-    """NoiseReductionItem: DeviceControlWidget (equal-width mode buttons) + child-mode panel."""
+    """Segmented control of the model's noise modes + a level row for the selected mode."""
 
     def __init__(self, page: "DetailPage") -> None:
         super().__init__()
         self.page = page
         v = QVBoxLayout(self)
-        v.setContentsMargins(0, 16, 0, 16)
+        v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(0)
-        self.row = QHBoxLayout()
-        self.row.setContentsMargins(16, 0, 16, 0)
-        self.row.setSpacing(0)
-        v.addLayout(self.row)
+        self.seg_wrap = QWidget()
+        sl = QVBoxLayout(self.seg_wrap)
+        sl.setContentsMargins(12, 12, 12, 12)
+        v.addWidget(self.seg_wrap)
+        self.seg: Optional[SegmentedControl] = None
+        self.modes_list: list[NoiseMode] = []
+        self.child = Card(bg="")          # transparent: sits inside the noise group's card
         self.child_wrap = QWidget()
-        cw = QVBoxLayout(self.child_wrap)
-        cw.setContentsMargins(16, 10, 16, 0)
-        self.child_card = Card(bg="mode_unselected", radius=16)
-        cw.addWidget(self.child_card)
+        cl = QVBoxLayout(self.child_wrap)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.addWidget(self.child)
         v.addWidget(self.child_wrap)
         self.child_wrap.setMaximumHeight(0)
-        self._anim = QPropertyAnimation(self.child_wrap, b"maximumHeight", self)
-        self._anim.setDuration(200)
-        self._anim.setEasingCurve(QEasingCurve.OutCubic)
-        self.buttons: dict[int, ModeButton] = {}
+        self._height = Spring(0.0, 1.0, 0.3, self)          # row insertion / removal
+        self._height.valueChanged.connect(lambda h: self.child_wrap.setMaximumHeight(max(0, int(h))))
         self._modes_sig = None
-        self._child_kind: Optional[tuple] = None
+        self._child_kind = None
         self._child_row = None
 
     # ---------------------------------------------------------------- data
@@ -73,20 +73,18 @@ class NoiseControl(QWidget):
         sig = tuple((m.index, m.mode_type) for m in modes)
         if sig != self._modes_sig:
             self._modes_sig = sig
-            clear_layout(self.row)
-            self.buttons = {}
-            for m in modes:
-                b = ModeButton(noise_mode_label(m.mode_type), noise_mode_icon(m.mode_type))
-                b.clicked.connect(lambda m=m: self.pick(m.index))
-                self.buttons[m.index] = b
-                self.row.addWidget(b, 1)
+            self.modes_list = modes
+            clear_layout(self.seg_wrap.layout())
+            self.seg = SegmentedControl([(noise_mode_label(m.mode_type), noise_mode_icon(m.mode_type)) for m in modes])
+            self.seg.selected.connect(lambda i: self.pick(self.modes_list[i].index))
+            self.seg_wrap.layout().addWidget(self.seg)
         act = self.active(modes)
-        for idx, b in self.buttons.items():
-            b.set_selected(act is not None and act.index == idx)
+        if self.seg is not None:
+            self.seg.set_index(modes.index(act) if act in modes else -1)
+            self.seg.set_busy(-1)
         self.refresh_children(act)
 
     def _child_spec(self, act: Optional[NoiseMode]):
-        """-> (kind, parent index, row factory, row updater) for the selected mode's child panel."""
         nr = self.page.st.noise
         if act is None:
             return None
@@ -103,20 +101,19 @@ class NoiseControl(QWidget):
                     if auto is not None:
                         text = f"{text}: {noise_level_label(auto.mode_type)}"
                 return text
-            make = lambda: JumpRow(S("melody_common_noise_reduction_type_title"), summary(),  # noqa: E731
+            make = lambda: JumpRow(S("melody_common_noise_reduction_type_title"), None, summary(),  # noqa: E731
                                    on_click=lambda: self.choose_levels(levels, S("melody_common_noise_reduction_type_popup_title")))
-            return ("levels", act.index), make, lambda row: row.set_summary(summary())
+            return ("levels", act.index), make, lambda row: row.set_status(summary())
         if act.mode_type == 10 and act.children:
             def summary() -> str:
                 cur = next((c for c in act.children if c.index == nr.current_index), None)
                 return noise_level_label(cur.mode_type if cur else 12)
-            make = lambda: JumpRow(S("melody_common_adapter_noise_range_title"), summary(),  # noqa: E731
+            make = lambda: JumpRow(S("melody_common_adapter_noise_range_title"), None, summary(),  # noqa: E731
                                    on_click=lambda: self.choose_levels(act.children, S("melody_common_adapter_noise_range_title")))
-            return ("scope", act.index), make, lambda row: row.set_summary(summary())
+            return ("scope", act.index), make, lambda row: row.set_status(summary())
         if act.mode_type == 2 and len(act.children) > 1:
             voice = act.children[1]
-            make = lambda: SwitchRow(S("melody_common_noise_reduction_vocal_enhancement"),  # noqa: E731
-                                     S("melody_common_noise_reduction_vocal_enhancement_summary"),
+            make = lambda: SwitchRow(S("melody_common_noise_reduction_vocal_enhancement"), None,  # noqa: E731
                                      nr.current_index == voice.index,
                                      lambda on: self.pick(voice.index if on else act.children[0].index, False))
             return ("voice", act.index), make, lambda row: row.set_checked(nr.current_index == voice.index)
@@ -129,24 +126,20 @@ class NoiseControl(QWidget):
             if spec and self._child_row is not None:
                 spec[2](self._child_row)
             return
-        was_open = self._child_kind is not None
         self._child_kind = kind
-        self.child_card.setUpdatesEnabled(False)
-        clear_layout(self.child_card.v)
-        self.child_card.rows = []
+        self.child.setUpdatesEnabled(False)
+        clear_layout(self.child.v)
+        self.child.rows = []
         self._child_row = None
         if spec:
+            from ..widgets import Hairline
+            self.child.v.addWidget(Hairline())
             self._child_row = spec[1]()
-            self.child_card.add(self._child_row)
-        self.child_card.setUpdatesEnabled(True)
-        target = self.child_wrap.layout().sizeHint().height() if spec else 0
-        if was_open and spec:
-            self.child_wrap.setMaximumHeight(target)  # content swap: no animation
-            return
-        self._anim.stop()
-        self._anim.setStartValue(self.child_wrap.maximumHeight())
-        self._anim.setEndValue(target)
-        self._anim.start()
+            self.child.add(self._child_row)
+            self._child_row.set_position(False, True)
+        self.child.setUpdatesEnabled(True)
+        target = self.child.sizeHint().height() if spec else 0
+        self._height.animate_to(float(target))
 
     # ---------------------------------------------------------------- actions
     def pick(self, index: int, check_parent: bool = True) -> None:
@@ -160,13 +153,11 @@ class NoiseControl(QWidget):
             act = self.active(self.modes())
             if act is not None and act.index == index:
                 return
-        b = self.buttons.get(index)
-        if b:
-            b.set_loading(True)
+        if self.seg is not None:
+            i = next((n for n, m in enumerate(self.modes_list) if m.index == index), -1)
+            self.seg.set_busy(i)
 
         def done(ok) -> None:
-            if b:
-                b.set_loading(False)
             if not ok:
                 self.page.app.toast(S("melody_ui_detail_main_set_noise_reduction_failed"))
             self.refresh()
@@ -194,14 +185,15 @@ class DetailPage(Page):
     def __init__(self, app) -> None:
         super().__init__(app)
         self.updaters: dict[str, Callable[[], None]] = {}
+        self.topbar.set_back_text(S("melody_common_my_devices"))
+        bar = QWidget()
+        bl = QHBoxLayout(bar)
+        bl.setContentsMargins(20, 10, 20, 20)
         self.connect_btn = button(S("melody_common_connect"))
         self.connect_btn.clicked.connect(self.app.connect_current)
-        wrap = QWidget()
-        wl = QHBoxLayout(wrap)
-        wl.setContentsMargins(32, 8, 32, 20)
-        wl.addWidget(self.connect_btn)
-        self.connect_wrap = wrap
-        self.layout().addWidget(wrap)
+        bl.addWidget(self.connect_btn)
+        self.connect_bar = bar
+        self.set_bottom(bar)
 
     # ---------------------------------------------------------------- build
     def signature(self):
@@ -211,81 +203,91 @@ class DetailPage(Page):
     def build(self) -> None:
         self.updaters = {}
         st = self.st
-        header = QWidget()
-        hv = QVBoxLayout(header)
-        hv.setContentsMargins(16, 0, 16, 0)
-        hv.setSpacing(6)
-        self.name_lbl = label("", "deviceName", wrap=True)
+        hero = QWidget()
+        hv = QVBoxLayout(hero)
+        hv.setContentsMargins(0, 0, 0, 0)
+        hv.setSpacing(4)
+        hv.addWidget(ProductImage())
         self.battery = BatteryStrip()
-        hv.addWidget(self.name_lbl)
         hv.addWidget(self.battery)
-        self.body.addWidget(header)
-        self.body.addWidget(ProductImage())
+        self.body.addWidget(hero)
         self.updaters["header"] = self.update_header
 
         for sec in build_sections(self.model, st):
-            box = self.section(sec.title)
+            title = sec.title
+            if sec.key == "noise":
+                title = S("melody_common_detail_main_set_noise_reduction")
+            box = None
             for item in sec.items:
-                w = self.make_item(item)
-                if w is not None:
-                    box.add(w, divider=item != "NoiseReductionItem")
-            box.setEnabled(st.connected)
+                made = self.make_item(item)
+                if made is None:
+                    continue
+                w, footer = made
+                if footer or box is None:
+                    # explanatory text becomes an iOS group footer -> the row gets its own group
+                    box = self.section(title, footer=footer)
+                    box.setEnabled(st.connected)
+                    title = None
+                box.add(w)
+                if footer:
+                    box = None
         for fn in self.updaters.values():
             fn()
 
-    def make_item(self, key: str) -> Optional[QWidget]:
+    def make_item(self, key: str):
+        """-> (widget, footer text or None)."""
         st, model, dev = self.st, self.model, self.dev
         f = model.function if model else {}
 
-        def feature_switch(fid: int, title: str, summary: Optional[str] = None) -> SwitchRow:
-            row = SwitchRow(title, summary or None, bool(st.features.get(fid)))
+        def feature_switch(fid: int, title: str, footer: Optional[str] = None):
+            row = SwitchRow(title, None, bool(st.features.get(fid)))
             sync = lambda *_: row.set_checked(bool(self.st.features.get(fid)))  # noqa: E731
             row.toggled.connect(lambda on: self.run(dev.set_feature(fid, on), then=sync))
             self.updaters[key] = sync
-            return row
+            return row, footer or None
 
         if key == "NoiseReductionItem":
             w = NoiseControl(self)
             self.updaters[key] = w.refresh
-            return w
+            return w, None
         if key == "FreeDialogItem":
             return feature_switch(21, S("melody_common_smart_call_title"), S("melody_common_smart_call_summary"))
         if key == "VocalEnhanceSwitchItem":
             return feature_switch(9, S("melody_ui_vocal_enhancement_switch_title"))
         if key == "MultiDevicesConnectItem":
-            return JumpRow(S("melody_ui_multiple_devices_conenct_title"), S("melody_ui_multiple_devices_conenct_summary"),
-                           on_click=lambda: self.app.open_page("multi"))
+            return JumpRow(S("melody_ui_multiple_devices_conenct_title"),
+                           on_click=lambda: self.app.open_page("multi")), S("melody_ui_multiple_devices_conenct_summary")
         if key == "HiQualityAudioItem":
             return feature_switch(24, S("melody_common_high_tone_quality_title"), S("melody_common_high_tone_quality_summary"))
         if key in ("SpatialAudioItem", "SpatialSoundSwitch"):
             title = spatial_title(f.get("spatialDescriptionType"))
             return feature_switch(27, title, S("melody_ui_pref_spatial_audio_summary_new", title))
         if key == "EqualizerItem":
-            row = JumpRow(eq_title(model.name if model else "", f.get("equalizer", 0)), None, "", True,
+            row = JumpRow(eq_title(model.name if model else "", f.get("equalizer", 0)), None, "",
                           on_click=self.open_equalizer)
             self.updaters[key] = lambda: row.set_status(self.current_eq_name())
-            return row
+            return row, None
         if key == "AdaptiveVolumeItem":
             return feature_switch(48, S("melody_ui_guide_adaptive_volume_title"), S("melody_ui_guide_adaptive_volume_intro"))
         if key == "AdaptiveEarItem":
             return feature_switch(49, S("melody_ui_guide_adaptive_lr_ear_title"), S("melody_ui_guide_adaptive_lr_ear_intro"))
         if key == "EarphoneControlsItem":
-            return JumpRow(S("melody_ui_earphone_controls_title"), on_click=lambda: self.app.open_page("controls"))
+            return JumpRow(S("melody_ui_earphone_controls_title"), on_click=lambda: self.app.open_page("controls")), None
         if key == "GameModeItem":
             fid = 40 if 40 in st.features else 6
             return feature_switch(fid, S("melody_ui_earphone_function_control_game_mode"), S("melody_ui_guide_game_mode_intro"))
         if key == "DropDetectionItem":
             return feature_switch(22, S("melody_common_drop_detection_title"))
         if key == "FindDeviceItem":
-            return JumpRow(S("melody_ui_find_device_title"), on_click=lambda: self.app.open_page("find"))
+            return JumpRow(S("melody_ui_find_device_title"), on_click=lambda: self.app.open_page("find")), None
         if key == "MoreSettingItem":
-            return JumpRow(S("melody_ui_more_setting_title"), on_click=lambda: self.app.open_page("more"))
+            return JumpRow(S("melody_ui_more_setting_title"), on_click=lambda: self.app.open_page("more")), None
         if key == "FirmwareVersionItem":
             row = StaticRow(S("melody_ui_firmware_version_title"), " ")
-            self.updaters[key] = lambda: row.set_summary(self.st.firmware(P.LEFT) or self.st.firmware(P.RIGHT) or " ")
-            return row
+            self.updaters[key] = lambda: row.set_summary(self.st.firmware(P.LEFT) or self.st.firmware(P.RIGHT) or "")
+            return row, None
         if key == "DisconnectItem":
-            return DangerRow(S("melody_ui_detail_main_menu_disconnect"), self.app.disconnect)
+            return DangerRow(S("melody_ui_detail_main_menu_disconnect"), self.app.disconnect), None
         return None
 
     # ---------------------------------------------------------------- helpers
@@ -313,10 +315,12 @@ class DetailPage(Page):
     def update_header(self) -> None:
         st, model = self.st, self.model
         name = st.name or (model.name if model else "")
-        if self.name_lbl.text() != name:
-            self.name_lbl.setText(name)
+        if self.title_text != name:
+            self.set_title(name)
         self.battery.update_state(st.connected, st.battery, S("melody_ui_unconnect"))
-        self.connect_wrap.setVisible(not st.connected)
+        if self.connect_bar.isHidden() != st.connected:
+            self.connect_bar.setHidden(st.connected)
+            self._layout_children()
 
     # ---------------------------------------------------------------- state
     def on_state(self, what: str) -> None:

@@ -1,15 +1,15 @@
-"""Device list (HeyMelody home): paired OnePlus/OPPO earbuds as cards."""
+"""Device list: paired OnePlus/OPPO earbuds as an inset-grouped list (Settings › Bluetooth style)."""
 from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import QRectF, Qt, Signal
+from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QPainter, QPixmap
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QVBoxLayout, QWidget
 
 from .. import theme
 from ..strings import S
-from ..widgets import BatteryStrip, RoundedPanel, label
+from ..widgets import BatteryStrip, JumpRow
 from .base import Page
 
 _IMG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "assets", "images",
@@ -21,7 +21,7 @@ class _Thumb(QWidget):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setFixedSize(84, 84)
+        self.setFixedSize(52, 52)
         if _Thumb._pm is None:
             _Thumb._pm = QPixmap(_IMG)
 
@@ -30,36 +30,26 @@ class _Thumb(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
         p.setRenderHint(QPainter.SmoothPixmapTransform)
         p.setPen(Qt.NoPen)
-        p.setBrush(theme.current().c("mode_unselected"))
-        p.drawRoundedRect(QRectF(0, 0, 84, 84), 16, 16)
+        p.setBrush(theme.current().c("page_bg"))
+        p.drawRoundedRect(QRectF(0, 0, 52, 52), 12, 12)
         if not self._pm.isNull():
-            p.drawPixmap(QRectF(6, 6, 72, 72).toRect(), self._pm)
+            p.drawPixmap(QRectF(4, 4, 44, 44).toRect(), self._pm)
 
 
-class DeviceCard(RoundedPanel):
-    clicked = Signal()
-
-    def __init__(self, name: str, status: str, connected: bool) -> None:
-        super().__init__("card_bg", 20)
-        self.setCursor(Qt.PointingHandCursor)
-        h = QHBoxLayout(self)
-        h.setContentsMargins(14, 14, 18, 14)
-        h.setSpacing(14)
-        h.addWidget(_Thumb())
-        col = QVBoxLayout()
-        col.setSpacing(4)
-        col.addStretch(1)
-        col.addWidget(label(name, "rowTitle", wrap=True))
-        self.battery = BatteryStrip()
-        self.battery.hide()
-        col.addWidget(self.battery)
-        col.addWidget(label(status, "rowStatusBlue" if connected else "rowSummary"))
-        col.addStretch(1)
-        h.addLayout(col, 1)
-
-    def mouseReleaseEvent(self, e) -> None:  # noqa: N802
-        if self.rect().contains(e.position().toPoint()):
-            self.clicked.emit()
+class DeviceRow(JumpRow):
+    def __init__(self, name: str, status: str, battery=None) -> None:
+        super().__init__(name, status)
+        self.h.insertWidget(0, _Thumb(), 0, Qt.AlignVCenter)
+        self.h.setContentsMargins(12, 10, 16, 10)
+        self.setMinimumHeight(72)
+        if battery is not None:
+            strip = BatteryStrip()
+            strip.layout().setSpacing(14)
+            strip.layout().takeAt(0)                 # left-align (drop the leading stretch)
+            col = self.h.itemAt(1).layout()
+            col.addWidget(strip)
+            strip.update_state(True, battery, "")
+            self.set_summary(None)
 
 
 class HomePage(Page):
@@ -67,9 +57,7 @@ class HomePage(Page):
 
     def __init__(self, app) -> None:
         super().__init__(app)
-        self.topbar.title.setText(S("melody_common_my_devices"))
-        self.topbar.title.setObjectName("bigTitle")
-        theme.style_label(self.topbar.title, "bigTitle")
+        self.set_title(S("melody_common_my_devices"))
         self.devices: list = []
 
     def _melody(self) -> list:
@@ -82,15 +70,16 @@ class HomePage(Page):
 
     def build(self) -> None:
         st = self.st
-        for d in self._melody():
+        devices = self._melody()
+        if not devices:
+            return
+        sec = self.section()
+        for d in devices:
             active = st.connected and st.address == d.address
-            card = DeviceCard(d.name, S("melody_ui_connected" if active or d.connected else "melody_ui_unconnect"),
-                              active or d.connected)
-            if active:
-                card.battery.update_state(True, st.battery, "")
-                card.battery.show()
-            card.clicked.connect(lambda d=d: self.app.open_device(d.address, d.name))
-            self.body.addWidget(card)
+            row = DeviceRow(d.name, S("melody_ui_connected" if active or d.connected else "melody_ui_unconnect"),
+                            st.battery if active else None)
+            row.clicked.connect(lambda d=d: self.app.open_device(d.address, d.name))
+            sec.add(row)
 
     def set_devices(self, devices: list) -> None:
         self.devices = devices

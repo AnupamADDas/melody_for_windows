@@ -1,30 +1,29 @@
-"""COUI-style widgets mirroring HeyMelody's look (cards, preference rows, switch, mode buttons...)."""
+"""Apple-style widgets: inset-grouped lists, iOS switch, segmented control, nav bar...
+
+Interaction rules (WWDC "Designing Fluid Interfaces"):
+  * feedback on press, never only on release (cells highlight, buttons shrink instantly);
+  * every animation is a spring from the *current* value, so it can be grabbed / reversed;
+  * drags track 1:1 and hand their release velocity to the settling spring.
+"""
 from __future__ import annotations
 
 import os
 from typing import Callable, Optional
 
-from PySide6.QtCore import (
-    Property, QEasingCurve, QPointF, QPropertyAnimation, QRectF, QSize, Qt, QTimer, Signal,
-)
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPixmap
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QAbstractButton, QFrame, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
+    QAbstractButton, QFrame, QHBoxLayout, QLabel, QSizePolicy, QSlider, QVBoxLayout, QWidget,
 )
 
 from . import theme
+from .motion import Spring, VelocityTracker, project
 from .vector import drawable_pixmap
 
 _ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "assets")
 
 
-def icon_label(name: str, size: int, color: Optional[str] = None, force: bool = True) -> QLabel:
-    lbl = QLabel()
-    lbl.setFixedSize(size, size)
-    lbl.setPixmap(drawable_pixmap(name, size, color or theme.current().icon_tint, force))
-    return lbl
-
-
+# =========================================================================== text
 def label(text: str, style: str, wrap: bool = False) -> QLabel:
     """QLabel styled from theme.TEXT_STYLES (font + palette; no stylesheet)."""
     lbl = QLabel(text)
@@ -34,109 +33,238 @@ def label(text: str, style: str, wrap: bool = False) -> QLabel:
     return lbl
 
 
-def button(text: str, kind: str = "primary") -> QPushButton:
-    """QPushButton with a tiny per-widget stylesheet (primary/secondary/danger/text/icon)."""
-    b = QPushButton(text)
-    b.setCursor(Qt.PointingHandCursor)
-    b.setStyleSheet(theme.qss_button(kind))
-    return b
+def icon_label(name: str, size: int, color: Optional[str] = None, force: bool = True) -> QLabel:
+    lbl = QLabel()
+    lbl.setFixedSize(size, size)
+    lbl.setPixmap(drawable_pixmap(name, size, color or theme.current().icon_tint, force))
+    return lbl
+
+
+def draw_chevron(p: QPainter, cx: float, cy: float, h: float, color: QColor, left: bool = False,
+                 width: float = 2.0) -> None:
+    """SF-style chevron (› or ‹) with round caps."""
+    pen = QPen(color, width)
+    pen.setCapStyle(Qt.RoundCap)
+    pen.setJoinStyle(Qt.RoundJoin)
+    p.setPen(pen)
+    w = h * 0.55
+    path = QPainterPath()
+    if left:
+        path.moveTo(cx + w / 2, cy - h / 2)
+        path.lineTo(cx - w / 2, cy)
+        path.lineTo(cx + w / 2, cy + h / 2)
+    else:
+        path.moveTo(cx - w / 2, cy - h / 2)
+        path.lineTo(cx + w / 2, cy)
+        path.lineTo(cx - w / 2, cy + h / 2)
+    p.drawPath(path)
+
+
+def draw_checkmark(p: QPainter, cx: float, cy: float, size: float, color: QColor) -> None:
+    pen = QPen(color, 2.2)
+    pen.setCapStyle(Qt.RoundCap)
+    pen.setJoinStyle(Qt.RoundJoin)
+    p.setPen(pen)
+    path = QPainterPath()
+    path.moveTo(cx - size * 0.45, cy)
+    path.lineTo(cx - size * 0.1, cy + size * 0.35)
+    path.lineTo(cx + size * 0.5, cy - size * 0.38)
+    p.drawPath(path)
+
+
+# =========================================================================== surfaces
+class RoundedPanel(QFrame):
+    """Self-painted rounded background. ``bg`` is a Theme colour token."""
+
+    def __init__(self, bg: str = "card_bg", radius: float = 12.0, top_only: bool = False) -> None:
+        super().__init__()
+        self.bg, self.radius, self.top_only = bg, radius, top_only
+
+    def paintEvent(self, _e) -> None:  # noqa: N802
+        if not self.bg:
+            return  # transparent container
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setPen(Qt.NoPen)
+        p.setBrush(theme.current().c(self.bg))
+        r = QRectF(self.rect())
+        if self.top_only:
+            r.adjust(0, 0, 0, self.radius)
+        p.drawRoundedRect(r, self.radius, self.radius)
 
 
 class Hairline(QWidget):
-    """Inset divider between rows (0.33dp line, COUI)."""
+    """Cell separator: inset from the leading edge, runs to the trailing edge (iOS)."""
 
-    def __init__(self) -> None:
+    def __init__(self, inset: int = 16) -> None:
         super().__init__()
+        self.inset = inset
         self.setFixedHeight(1)
 
     def paintEvent(self, _e) -> None:  # noqa: N802
         p = QPainter(self)
-        p.fillRect(self.rect().adjusted(16, 0, -16, 0), theme.current().c("divider"))
+        p.fillRect(self.rect().adjusted(self.inset, 0, 0, 0), theme.current().c("separator"))
 
 
-# --------------------------------------------------------------------------- switch
-class ToggleSwitch(QAbstractButton):
-    """COUISwitch: 44x24 track, 18px thumb with 3px inset, animated."""
+# =========================================================================== press feedback
+class _Pressable:
+    """Mixin: instant highlight on press, spring fade-out on release (cell deselection)."""
+
+    def _init_press(self) -> None:
+        self._press = Spring(0.0, 1.0, 0.25, self)
+        self._press.valueChanged.connect(lambda _v: self.update())
+        self._down = False
+
+    def _press_down(self) -> None:
+        self._down = True
+        self._press.jump(1.0)
+
+    def _press_up(self) -> None:
+        self._down = False
+        self._press.animate_to(0.0)
+
+
+# =========================================================================== switch
+class ToggleSwitch(QAbstractButton, _Pressable):
+    """iOS switch: 51x31, green when on; spring thumb that stretches while pressed."""
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setCheckable(True)
         self.setCursor(Qt.PointingHandCursor)
-        self.setFixedSize(44, 24)
-        self._pos = 0.0
-        self._anim = QPropertyAnimation(self, b"pos_", self)
-        self._anim.setDuration(180)
-        self._anim.setEasingCurve(QEasingCurve.OutCubic)
-        self.toggled.connect(self._animate)
-
-    def _animate(self, on: bool) -> None:
-        self._anim.stop()
-        self._anim.setEndValue(1.0 if on else 0.0)
-        self._anim.start()
+        self.setFixedSize(51, 31)
+        self._pos = Spring(0.0, 0.82, 0.3, self)
+        self._pos.valueChanged.connect(lambda _v: self.update())
+        self._init_press()
+        self.toggled.connect(lambda on: self._pos.animate_to(1.0 if on else 0.0))
 
     def setCheckedSilently(self, on: bool) -> None:  # noqa: N802
         self.blockSignals(True)
         self.setChecked(on)
         self.blockSignals(False)
-        self._anim.stop()
-        self._pos = 1.0 if on else 0.0
-        self.update()
+        self._pos.jump(1.0 if on else 0.0)
 
-    def get_pos(self) -> float:
-        return self._pos
+    def mousePressEvent(self, e) -> None:  # noqa: N802
+        self._press_down()
+        super().mousePressEvent(e)
 
-    def set_pos(self, v: float) -> None:
-        self._pos = v
-        self.update()
-
-    pos_ = Property(float, get_pos, set_pos)
+    def mouseReleaseEvent(self, e) -> None:  # noqa: N802
+        self._press_up()
+        super().mouseReleaseEvent(e)
 
     def paintEvent(self, _e) -> None:  # noqa: N802
         t = theme.current()
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        off, on = t.c("switch_off"), QColor(t.accent)
-        k = self._pos
+        k = max(0.0, min(1.0, self._pos.value))
+        off = QColor("#39393D") if t.dark else QColor("#E9E9EA")
+        on = QColor(t.green)
         track = QColor(int(off.red() + (on.red() - off.red()) * k), int(off.green() + (on.green() - off.green()) * k),
-                       int(off.blue() + (on.blue() - off.blue()) * k), int(off.alpha() + (255 - off.alpha()) * k))
+                       int(off.blue() + (on.blue() - off.blue()) * k))
         if not self.isEnabled():
-            track.setAlphaF(track.alphaF() * 0.4)
+            p.setOpacity(0.4)
         p.setPen(Qt.NoPen)
         p.setBrush(track)
-        p.drawRoundedRect(QRectF(0, 0, 44, 24), 12, 12)
-        x = 3 + k * (44 - 18 - 6)
+        p.drawRoundedRect(QRectF(0, 0, 51, 31), 15.5, 15.5)
+        stretch = 7.0 * self._press.value                       # thumb widens while held
+        w = 27 + stretch
+        x = 2 + self._pos.value * (51 - 4 - 27) - (stretch if self._pos.value > 0.5 else 0)
+        for i, a in ((3, 18), (1, 28)):                         # soft shadow
+            p.setBrush(QColor(0, 0, 0, a))
+            p.drawRoundedRect(QRectF(x, 2 + i * 0.6, w, 27), 13.5, 13.5)
         p.setBrush(QColor("#FFFFFF"))
-        p.drawEllipse(QRectF(x, 3, 18, 18))
+        p.drawRoundedRect(QRectF(x, 2, w, 27), 13.5, 13.5)
 
 
-# --------------------------------------------------------------------------- rows
-class Row(QFrame):
-    """Base COUI preference row: min height 48, 16px side padding, pressed highlight."""
+# =========================================================================== buttons
+class PillButton(QAbstractButton, _Pressable):
+    """Filled / gray / destructive / plain button; shrinks to 97% on press."""
+
+    def __init__(self, text: str, kind: str = "filled") -> None:
+        super().__init__()
+        self.setText(text)
+        self.kind = kind
+        self.setCursor(Qt.PointingHandCursor)
+        self._init_press()
+        self.setMinimumHeight(50)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(max(120, self.fontMetrics().horizontalAdvance(self.text()) + 48), 50)
+
+    def mousePressEvent(self, e) -> None:  # noqa: N802
+        self._press_down()
+        super().mousePressEvent(e)
+
+    def mouseReleaseEvent(self, e) -> None:  # noqa: N802
+        self._press_up()
+        super().mouseReleaseEvent(e)
+
+    def paintEvent(self, _e) -> None:  # noqa: N802
+        t = theme.current()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        s = 1.0 - 0.03 * self._press.value
+        p.translate(self.width() / 2, self.height() / 2)
+        p.scale(s, s)
+        p.translate(-self.width() / 2, -self.height() / 2)
+        if not self.isEnabled():
+            p.setOpacity(0.35)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        if self.kind == "filled":
+            bg, fg = QColor(t.accent), QColor("#FFFFFF")
+        elif self.kind == "destructive":
+            bg, fg = t.c("fill"), QColor(t.danger)
+        elif self.kind == "plain":
+            bg, fg = QColor(0, 0, 0, 0), QColor(t.accent)
+        elif self.kind == "plain_destructive":
+            bg, fg = QColor(0, 0, 0, 0), QColor(t.danger)
+        else:
+            bg, fg = t.c("fill"), QColor(t.accent)
+        plain = self.kind.startswith("plain")
+        if self._press.value > 0 and not plain:
+            bg = bg.darker(100 + int(12 * self._press.value)) if not t.dark else bg.lighter(100 + int(25 * self._press.value))
+        p.setPen(Qt.NoPen)
+        p.setBrush(bg)
+        p.drawRoundedRect(r, 14, 14)
+        if plain and self._press.value > 0:
+            p.setOpacity(1.0 - 0.6 * self._press.value)
+        p.setPen(fg)
+        p.setFont(theme.font(17, QFont.DemiBold, -0.2))
+        p.drawText(r, Qt.AlignCenter, self.text())
+
+
+def button(text: str, kind: str = "filled") -> PillButton:
+    """kind: filled | gray | destructive | plain (old names primary/secondary/danger/text map too)."""
+    kind = {"primary": "filled", "secondary": "gray", "danger": "destructive", "text": "plain"}.get(kind, kind)
+    return PillButton(text, kind)
+
+
+# =========================================================================== rows
+class Row(QFrame, _Pressable):
+    """Inset-grouped cell: 17px title (+ optional 15px subtitle), accessories on the right."""
     clicked = Signal()
 
     def __init__(self, title: str, summary: Optional[str] = None, clickable: bool = False,
                  title_obj: str = "rowTitle") -> None:
         super().__init__()
-        self.setObjectName("row")
         self._clickable = clickable
-        self._pressed = False
-        self._hover = False
         self.first = self.last = False
-        self.setMinimumHeight(52)
+        self._init_press()
+        self.setMinimumHeight(46)
         if clickable:
             self.setCursor(Qt.PointingHandCursor)
         self.h = QHBoxLayout(self)
-        self.h.setContentsMargins(16, 12, 16, 12)
-        self.h.setSpacing(8)
+        self.h.setContentsMargins(16, 11, 16, 11)
+        self.h.setSpacing(10)
         col = QVBoxLayout()
-        col.setSpacing(2)
+        col.setSpacing(1)
         self.title = label(title, title_obj, wrap=True)
         self.summary = label(summary or "", "rowSummary", wrap=True)
         col.addWidget(self.title)
         col.addWidget(self.summary)
         self.h.addLayout(col, 1)
-        # NB: only toggle visibility once parented - setVisible(True) on a parentless widget
-        # creates a native top-level window (visible flicker + ~20 ms each).
+        # only toggle visibility once parented (parentless setVisible(True) = native window)
         if not summary:
             self.summary.hide()
 
@@ -147,67 +275,79 @@ class Row(QFrame):
 
     def set_position(self, first: bool, last: bool) -> None:
         self.first, self.last = first, last
-        self.h.setContentsMargins(16, 14 if first else 12, 16, 14 if last else 12)
-
-    def enterEvent(self, e) -> None:  # noqa: N802
-        self._hover = self._clickable
-        self.update()
-
-    def leaveEvent(self, e) -> None:  # noqa: N802
-        self._hover = self._pressed = False
-        self.update()
 
     def mousePressEvent(self, e) -> None:  # noqa: N802
         if self._clickable and self.isEnabled() and e.button() == Qt.LeftButton:
-            self._pressed = True
-            self.update()
+            self._press_down()
+
+    def mouseMoveEvent(self, e) -> None:  # noqa: N802
+        # drag away cancels, drag back re-arms (iOS touch hysteresis)
+        inside = self.rect().adjusted(-10, -10, 10, 10).contains(e.position().toPoint())
+        if self._down and not inside:
+            self._press_up()
+            self._cancelled = True
+        elif inside and getattr(self, "_cancelled", False) and e.buttons() & Qt.LeftButton:
+            self._cancelled = False
+            self._press_down()
 
     def mouseReleaseEvent(self, e) -> None:  # noqa: N802
-        if self._pressed:
-            self._pressed = False
-            self.update()
-            if self.rect().contains(e.position().toPoint()):
+        was = self._down
+        self._cancelled = False
+        if was:
+            self._press_up()
+            if self.rect().adjusted(-10, -10, 10, 10).contains(e.position().toPoint()):
                 self.on_click()
 
     def on_click(self) -> None:
         self.clicked.emit()
 
-    def paintEvent(self, e) -> None:  # noqa: N802
-        if not (self._pressed or self._hover) or not self.isEnabled():
+    def paintEvent(self, _e) -> None:  # noqa: N802
+        k = self._press.value
+        if k <= 0.001 or not self.isEnabled():
             return
         t = theme.current()
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         r = QRectF(self.rect())
+        rad = 12.0
         path = QPainterPath()
-        rad = 20.0
-        tl = tr = rad if self.first else 0
-        bl = br = rad if self.last else 0
+        tl = rad if self.first else 0
+        bl = rad if self.last else 0
         path.moveTo(r.left() + tl, r.top())
-        path.lineTo(r.right() - tr, r.top())
-        path.quadTo(r.right(), r.top(), r.right(), r.top() + tr)
-        path.lineTo(r.right(), r.bottom() - br)
-        path.quadTo(r.right(), r.bottom(), r.right() - br, r.bottom())
+        path.lineTo(r.right() - tl, r.top())
+        path.quadTo(r.right(), r.top(), r.right(), r.top() + tl)
+        path.lineTo(r.right(), r.bottom() - bl)
+        path.quadTo(r.right(), r.bottom(), r.right() - bl, r.bottom())
         path.lineTo(r.left() + bl, r.bottom())
         path.quadTo(r.left(), r.bottom(), r.left(), r.bottom() - bl)
         path.lineTo(r.left(), r.top() + tl)
         path.quadTo(r.left(), r.top(), r.left() + tl, r.top())
         c = t.c("card_pressed")
-        if not self._pressed:
-            c.setAlphaF(c.alphaF() * 0.55)
+        c.setAlphaF(c.alphaF() * k)
         p.fillPath(path, c)
 
 
+class _Chevron(QWidget):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFixedSize(10, 18)
+
+    def paintEvent(self, _e) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        draw_chevron(p, 5, 9, 12, theme.current().c("chevron"), width=2.0)
+
+
 class JumpRow(Row):
-    """Title/summary + optional right status text + chevron (MelodyUiCOUIJumpPreference)."""
+    """Disclosure cell: title, optional value on the right, chevron."""
 
     def __init__(self, title: str, summary: Optional[str] = None, status: Optional[str] = None,
                  blue_status: bool = False, on_click: Optional[Callable[[], None]] = None) -> None:
         super().__init__(title, summary, clickable=True)
-        self.status = label(status or "", "rowStatusBlue" if blue_status else "rowStatus")
-        self.status.setMaximumWidth(170)
+        self.status = label(status or "", "rowStatus")
         self.status.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.chevron = icon_label("coui_btn_next_normal", 16, theme.current().label_tertiary, True)
+        self.status.setMaximumWidth(190)
+        self.chevron = _Chevron()
         self.h.addWidget(self.status, 0, Qt.AlignVCenter)
         self.h.addWidget(self.chevron, 0, Qt.AlignVCenter)
         if not status:
@@ -226,17 +366,13 @@ class SwitchRow(Row):
 
     def __init__(self, title: str, summary: Optional[str] = None, checked: bool = False,
                  on_toggled: Optional[Callable[[bool], None]] = None) -> None:
-        super().__init__(title, summary, clickable=True)
+        super().__init__(title, summary, clickable=False)
         self.switch = ToggleSwitch()
         self.switch.setCheckedSilently(checked)
-        self.h.addSpacing(8)
         self.h.addWidget(self.switch, 0, Qt.AlignVCenter)
         self.switch.toggled.connect(self.toggled.emit)
         if on_toggled:
             self.toggled.connect(on_toggled)
-
-    def on_click(self) -> None:
-        self.switch.toggle()
 
     def set_checked(self, on: bool) -> None:
         if self.switch.isChecked() != on:
@@ -244,8 +380,22 @@ class SwitchRow(Row):
 
 
 class StaticRow(Row):
-    def __init__(self, title: str, summary: Optional[str] = None) -> None:
-        super().__init__(title, summary, clickable=False)
+    """Title on the left, value on the right (long values wrap below as a subtitle)."""
+
+    def __init__(self, title: str, value: Optional[str] = None) -> None:
+        long_value = bool(value) and len(value) > 26
+        super().__init__(title, value if long_value else None, clickable=False)
+        self.value = label("" if long_value else (value or ""), "rowStatus")
+        self.value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.value.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.h.addWidget(self.value, 0, Qt.AlignVCenter)
+        if long_value or not value:
+            self.value.hide()
+
+    def set_summary(self, text: Optional[str]) -> None:
+        if self.value.text() != (text or ""):
+            self.value.setText(text or "")
+        self.value.setVisible(bool(text))
 
 
 class DangerRow(Row):
@@ -254,15 +404,28 @@ class DangerRow(Row):
         self.clicked.connect(on_click)
 
 
+class _Check(QWidget):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFixedSize(22, 22)
+        self.on = False
+
+    def paintEvent(self, _e) -> None:  # noqa: N802
+        if not self.on:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        draw_checkmark(p, 11, 11, 15, QColor(theme.current().accent))
+
+
 class ChoiceRow(Row):
-    """Radio-style row used in lists (title/summary + blue check when selected)."""
+    """List option with a tint checkmark when selected (single or multiple selection)."""
 
     def __init__(self, title: str, summary: Optional[str] = None, selected: bool = False,
                  on_click: Optional[Callable[[], None]] = None, multi: bool = False) -> None:
         super().__init__(title, summary, clickable=True)
         self.multi = multi
-        self.mark = QLabel()
-        self.mark.setFixedSize(24, 24)
+        self.mark = _Check()
         self.h.addWidget(self.mark, 0, Qt.AlignVCenter)
         self.set_selected(selected)
         if on_click:
@@ -270,22 +433,47 @@ class ChoiceRow(Row):
 
     def set_selected(self, on: bool) -> None:
         self.selected = on
+        self.mark.on = on
+        self.mark.update()
+
+
+class InfoButton(QAbstractButton, _Pressable):
+    """Circled "i" detail-disclosure button (UIButton.ButtonType.detailDisclosure)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFixedSize(30, 30)
+        self.setCursor(Qt.PointingHandCursor)
+        self._init_press()
+
+    def mousePressEvent(self, e) -> None:  # noqa: N802
+        self._press_down()
+        super().mousePressEvent(e)
+
+    def mouseReleaseEvent(self, e) -> None:  # noqa: N802
+        self._press_up()
+        super().mouseReleaseEvent(e)
+
+    def paintEvent(self, _e) -> None:  # noqa: N802
         t = theme.current()
-        if self.multi:
-            name = "coui_btn_check_on_normal" if on else "coui_btn_check_off_normal"
-            self.mark.setPixmap(drawable_pixmap(name, 24, t.accent if on else t.label_tertiary, False))
-        else:
-            self.mark.setPixmap(drawable_pixmap("coui_menu_ic_checkbox_selected_new", 24, t.accent, True)
-                                if on else QPixmap())
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setOpacity(1.0 - 0.6 * self._press.value)
+        c = QColor(t.accent)
+        p.setPen(QPen(c, 1.6))
+        p.setBrush(Qt.NoBrush)
+        p.drawEllipse(QRectF(5, 5, 20, 20))
+        p.setPen(c)
+        p.setFont(theme.font(13, QFont.Bold))
+        p.drawText(QRectF(5, 5, 20, 20), Qt.AlignCenter, "i")
 
 
 class SliderRow(QWidget):
     def __init__(self, title: Optional[str], minimum: int, maximum: int, value: int,
                  on_release: Callable[[int], None], fmt: Callable[[int], str] = str) -> None:
         super().__init__()
-        from PySide6.QtWidgets import QSlider
         v = QVBoxLayout(self)
-        v.setContentsMargins(16, 6, 16, 14)
+        v.setContentsMargins(16, 8, 16, 14)
         top = QHBoxLayout()
         if title:
             top.addWidget(label(title, "rowSummary"))
@@ -310,29 +498,11 @@ class SliderRow(QWidget):
             self.value_lbl.setText(str(value))
 
 
-# --------------------------------------------------------------------------- cards
-class RoundedPanel(QFrame):
-    """Self-painted rounded background (no stylesheet). ``bg`` is a Theme colour token."""
-
-    def __init__(self, bg: str = "card_bg", radius: float = 20.0, top_only: bool = False) -> None:
-        super().__init__()
-        self.bg, self.radius, self.top_only = bg, radius, top_only
-
-    def paintEvent(self, _e) -> None:  # noqa: N802
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.setPen(Qt.NoPen)
-        p.setBrush(theme.current().c(self.bg))
-        r = QRectF(self.rect())
-        if self.top_only:
-            r.adjust(0, 0, 0, self.radius)
-        p.drawRoundedRect(r, self.radius, self.radius)
-
-
+# =========================================================================== grouped list
 class Card(RoundedPanel):
-    """COUI preference card: 20px radius, rows separated by inset hairline dividers."""
+    """Inset-grouped section body (12px radius); rows separated by inset hairlines."""
 
-    def __init__(self, bg: str = "card_bg", radius: float = 20.0) -> None:
+    def __init__(self, bg: str = "card_bg", radius: float = 12.0) -> None:
         super().__init__(bg, radius)
         self.v = QVBoxLayout(self)
         self.v.setContentsMargins(0, 0, 0, 0)
@@ -351,215 +521,290 @@ class Card(RoundedPanel):
 
 
 class Section(QWidget):
-    """Category header (12px, secondary colour) + card; optional header action button."""
+    """Uppercase header + card + footer (UITableView.Style.insetGrouped)."""
 
-    def __init__(self, title: Optional[str] = None, action: Optional[tuple[str, Callable[[], None]]] = None) -> None:
+    def __init__(self, title: Optional[str] = None, action: Optional[tuple[str, Callable[[], None]]] = None,
+                 footer: Optional[str] = None) -> None:
         super().__init__()
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
-        v.setSpacing(8)
+        v.setSpacing(7)
         if title or action:
             h = QHBoxLayout()
-            h.setContentsMargins(16, 8, 8, 0)
+            h.setContentsMargins(16, 0, 8, 0)
             if title:
-                h.addWidget(label(title, "categoryTitle"))
+                h.addWidget(label(title.upper(), "categoryTitle"))
             h.addStretch(1)
             if action:
-                b = button(action[0], "text")
+                b = button(action[0], "plain")
+                b.setMinimumHeight(24)
                 b.clicked.connect(action[1])
                 h.addWidget(b)
                 self.action_button = b
             v.addLayout(h)
         self.card = Card()
         v.addWidget(self.card)
+        self.footer = label(footer or "", "footer", wrap=True)
+        self.footer.setContentsMargins(16, 0, 16, 0)
+        v.addWidget(self.footer)
+        if not footer:
+            self.footer.hide()
 
     def add(self, w: QWidget, divider: bool = True) -> QWidget:
         return self.card.add(w, divider)
 
+    def set_footer(self, text: Optional[str]) -> None:
+        self.footer.setText(text or "")
+        self.footer.setVisible(bool(text))
 
-# --------------------------------------------------------------------------- noise mode button
-class ModeButton(QWidget):
-    """NormalModeButton: 56px circle + 24px icon, 12px label 6px below (devicecontrol/c.java)."""
-    clicked = Signal()
 
-    def __init__(self, text: str, icon: str) -> None:
+# =========================================================================== segmented control
+class SegmentedControl(QWidget):
+    """UISegmentedControl with icon + label segments. The thumb is a spring: click to move it,
+    or drag it 1:1 and flick - the release velocity projects which segment it lands on."""
+    selected = Signal(int)
+
+    def __init__(self, items: list[tuple[str, Optional[str]]], index: int = -1) -> None:
         super().__init__()
-        self.text, self.icon = text, icon
-        self.selected = False
-        self.loading = False
-        self._spin = 0
-        self._timer = QTimer(self)
-        self._timer.timeout.connect(self._tick)
+        self.items = items
+        self.index = index
+        self.busy = -1
+        self.has_icons = any(icon for _t, icon in items)
+        self.setFixedHeight(76 if self.has_icons else 34)
         self.setCursor(Qt.PointingHandCursor)
-        self.setMinimumHeight(70 + 30)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self._press = False
+        self._thumb = Spring(float(max(index, 0)), 1.0, 0.32, self)
+        self._thumb.valueChanged.connect(lambda _v: self.update())
+        self._alpha = Spring(1.0 if index >= 0 else 0.0, 1.0, 0.25, self)
+        self._alpha.valueChanged.connect(lambda _v: self.update())
+        self._pressed_seg = -1
+        self._drag = False
+        self._grab_dx = 0.0
+        self._vt = VelocityTracker()
 
-    def _tick(self) -> None:
-        self._spin = (self._spin + 30) % 360
-        self.update()
+    # ----------------------------------------------------------------- geometry
+    def _seg_w(self) -> float:
+        return (self.width() - 4) / max(1, len(self.items))
 
-    def set_selected(self, on: bool) -> None:
-        if on:
-            self.set_loading(False)
-        if self.selected == on:
+    def _seg_at(self, x: float) -> int:
+        return max(0, min(len(self.items) - 1, int((x - 2) // self._seg_w())))
+
+    def set_index(self, index: int, animate: bool = True) -> None:
+        if index == self.index and (self._thumb.running or self._thumb.value == index):
             return
-        self.selected = on
-        self.update()
-
-    def set_loading(self, on: bool) -> None:
-        if self.loading == on:
+        self.index = index
+        if index < 0:
+            self._alpha.animate_to(0.0)
             return
-        self.loading = on
-        self._timer.start(60) if on else self._timer.stop()
+        if self._alpha.value < 0.01 or not animate:
+            self._thumb.jump(float(index))
+        else:
+            self._thumb.configure(1.0, 0.32).animate_to(float(index))
+        self._alpha.animate_to(1.0)
+
+    def set_busy(self, index: int) -> None:
+        self.busy = index
         self.update()
 
-    def sizeHint(self) -> QSize:  # noqa: N802
-        return QSize(80, 100)
-
+    # ----------------------------------------------------------------- input
     def mousePressEvent(self, e) -> None:  # noqa: N802
-        self._press = True
+        if not self.isEnabled():
+            return
+        x = e.position().x()
+        seg = self._seg_at(x)
+        self._pressed_seg = seg
+        thumb_x = 2 + self._thumb.value * self._seg_w()
+        self._drag = self.index >= 0 and thumb_x <= x <= thumb_x + self._seg_w()
+        self._grab_dx = x - thumb_x
+        self._vt.reset(x)
         self.update()
+
+    def mouseMoveEvent(self, e) -> None:  # noqa: N802
+        if not self._drag:
+            return
+        x = e.position().x()
+        self._vt.add(x)
+        pos = (x - self._grab_dx - 2) / self._seg_w()
+        self._thumb.jump(max(-0.15, min(len(self.items) - 0.85, pos)))   # 1:1 tracking
 
     def mouseReleaseEvent(self, e) -> None:  # noqa: N802
-        if self._press and self.rect().contains(e.position().toPoint()) and self.isEnabled():
-            self.clicked.emit()
-        self._press = False
+        x = e.position().x()
+        seg = self._seg_at(x)
+        if self._drag and abs(self._thumb.value - self.index) > 0.05:
+            v = self._vt.velocity() / self._seg_w()                   # segments / s
+            landing = self._thumb.value + project(v * 1000, 0.99) / 1000
+            target = max(0, min(len(self.items) - 1, round(landing)))
+            self._thumb.configure(0.85, 0.32).animate_to(float(target), velocity=v)
+            self._drag = False
+            self._pressed_seg = -1
+            if target != self.index:
+                self.index = target
+                self.selected.emit(target)
+            self.update()
+            return
+        self._drag = False
+        self._pressed_seg = -1
+        if self.rect().contains(e.position().toPoint()) and seg != self.index:
+            self.set_index(seg)
+            self.selected.emit(seg)
+        self.update()
+
+    # ----------------------------------------------------------------- paint
+    def paintEvent(self, _e) -> None:  # noqa: N802
+        t = theme.current()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        if not self.isEnabled():
+            p.setOpacity(0.4)
+        rad = 12.0 if self.has_icons else 9.0
+        p.setPen(Qt.NoPen)
+        p.setBrush(t.c("fill"))
+        p.drawRoundedRect(QRectF(self.rect()), rad, rad)
+        sw = self._seg_w()
+        # separators between unselected neighbours
+        p.setPen(QPen(t.c("separator"), 1))
+        for i in range(1, len(self.items)):
+            if abs(i - 0.5 - self._thumb.value) > 0.9:
+                x = 2 + i * sw
+                p.drawLine(QPointF(x, self.height() * 0.28), QPointF(x, self.height() * 0.72))
+        # thumb
+        if self._alpha.value > 0.01:
+            p.setOpacity(p.opacity() * self._alpha.value)
+            r = QRectF(2 + self._thumb.value * sw, 2, sw, self.height() - 4)
+            if self._drag:
+                r.adjust(-1.5, -1.5, 1.5, 1.5)
+            p.setPen(Qt.NoPen)
+            for dy, a in ((3, 14), (1, 20)):
+                p.setBrush(QColor(0, 0, 0, a))
+                p.drawRoundedRect(r.translated(0, dy * 0.5), rad - 2, rad - 2)
+            p.setBrush(t.c("thumb"))
+            p.drawRoundedRect(r, rad - 2, rad - 2)
+            p.setOpacity(0.4 if not self.isEnabled() else 1.0)
+        # contents
+        fg = t.c("label_primary")
+        for i, (text, icon) in enumerate(self.items):
+            cell = QRectF(2 + i * sw, 2, sw, self.height() - 4)
+            sel = self._alpha.value > 0.5 and abs(self._thumb.value - i) < 0.5
+            p.save()
+            if i == self._pressed_seg and not self._drag and i != self.index:
+                p.setOpacity(p.opacity() * 0.45)
+            if self.has_icons:
+                if icon:
+                    tint = t.accent if sel else t.label_primary
+                    pm = drawable_pixmap(icon, 24, tint, True)
+                    if i == self.busy:
+                        p.setOpacity(p.opacity() * 0.4)
+                    p.drawPixmap(int(cell.center().x() - 12), int(cell.top() + 12), pm)
+                p.setPen(fg if (sel or not t.dark) else t.c("label_secondary"))
+                p.setFont(theme.font(12, QFont.DemiBold if sel else QFont.Medium, 0.1))
+                p.drawText(QRectF(cell.left() + 2, cell.top() + 40, cell.width() - 4, 30),
+                           Qt.AlignHCenter | Qt.AlignTop | Qt.TextWordWrap, text)
+            else:
+                p.setPen(fg)
+                p.setFont(theme.font(13, QFont.DemiBold if sel else QFont.Normal))
+                p.drawText(cell, Qt.AlignCenter, text)
+            p.restore()
+
+
+# =========================================================================== battery
+class BatteryGlyph(QWidget):
+    """iOS battery capsule: outline, nub, fill (green when charging, red when low)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setFixedSize(27, 13)
+        self.level, self.charging = 0, False
+
+    def set_level(self, level: int, charging: bool) -> None:
+        self.level, self.charging = level, charging
         self.update()
 
     def paintEvent(self, _e) -> None:  # noqa: N802
         t = theme.current()
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        if not self.isEnabled():
-            p.setOpacity(0.3)
-        cx = self.width() / 2
-        circle = QRectF(cx - 28, 4, 56, 56)
-        bg = QColor(t.mode_selected) if self.selected else t.c("mode_unselected")
-        if self._press and not self.selected:
-            bg = bg.darker(115) if not t.dark else bg.lighter(160)
+        body = QRectF(0.5, 0.5, 23, 12)
+        outline = t.c("label_secondary")
+        p.setPen(QPen(outline, 1))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(body, 3.5, 3.5)
         p.setPen(Qt.NoPen)
-        p.setBrush(bg)
-        p.drawEllipse(circle)
-        if self.loading and not self.selected:
-            pen = p.pen()
-            from PySide6.QtGui import QPen
-            pen = QPen(QColor(t.accent), 2.2)
-            pen.setCapStyle(Qt.RoundCap)
-            p.setPen(pen)
-            p.drawArc(QRectF(cx - 9, 23, 18, 18), -self._spin * 16, 270 * 16)
-        else:
-            tint = t.mode_icon_selected if self.selected else t.mode_icon_unselected
-            pm = drawable_pixmap(self.icon, 24, tint, True)
-            p.drawPixmap(int(cx - 12), 20, pm)
-        p.setPen(t.c("label_primary") if self.selected else t.c("label_secondary"))
-        p.setFont(theme.font(12, QFont.Medium if self.selected else QFont.Normal))
-        p.drawText(QRectF(2, 66, self.width() - 4, 32), Qt.AlignHCenter | Qt.AlignTop | Qt.TextWordWrap, self.text)
+        p.setBrush(outline)
+        p.drawRoundedRect(QRectF(24.5, 4, 2, 5), 1, 1)
+        color = QColor(t.green) if self.charging else QColor(t.danger) if self.level <= 20 else t.c("label_primary")
+        p.setBrush(color)
+        w = max(2.0, 19.0 * self.level / 100)
+        p.drawRoundedRect(QRectF(2.5, 2.5, w, 8), 1.8, 1.8)
 
 
-# --------------------------------------------------------------------------- battery
 class BatterySlot(QWidget):
     def __init__(self, icon: str) -> None:
         super().__init__()
         self.icon = icon
         h = QHBoxLayout(self)
-        h.setContentsMargins(0, 0, 10, 0)
-        h.setSpacing(2)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(6)
         self.icon_lbl = QLabel()
-        self.icon_lbl.setFixedSize(14, 14)
+        self.icon_lbl.setFixedSize(16, 16)
         self.value = label("", "battery")
-        self.extra = QLabel()
-        self.extra.setFixedSize(12, 14)
+        self.glyph = BatteryGlyph()
         h.addWidget(self.icon_lbl)
+        h.addWidget(self.glyph)
         h.addWidget(self.value)
-        h.addWidget(self.extra)
+        self._last = None
+        self._icon_dark = None
         self.refresh_icon()
 
     def refresh_icon(self) -> None:
         t = theme.current()
-        if getattr(self, "_icon_dark", None) == t.dark:
+        if self._icon_dark == t.dark:
             return
         self._icon_dark = t.dark
         self._last = None
-        self.icon_lbl.setPixmap(drawable_pixmap(self.icon, 14, t.icon_tint, True))
+        self.icon_lbl.setPixmap(drawable_pixmap(self.icon, 16, t.label_secondary, True))
+        theme.style_label(self.value, "battery")
 
     def update_value(self, level: Optional[int], charging: bool) -> None:
-        # MelodyBatteryViews: hidden when level <= 0; number only; bolt or low-battery mini bar
         key = (level, charging)
-        if getattr(self, "_last", None) == key:
+        if self._last == key:
             return
         self._last = key
         if level is None or level <= 0:
             self.hide()
             return
         self.show()
-        self.value.setText(str(level))
-        t = theme.current()
-        if charging:
-            self.extra.setPixmap(drawable_pixmap("melody_ui_battery_charging_icon", 14, None, False))
-            self.extra.show()
-        elif level <= 20:
-            pm = QPixmap(12 * 2, 14 * 2)
-            pm.setDevicePixelRatio(2)
-            pm.fill(Qt.transparent)
-            p = QPainter(pm)
-            p.setRenderHint(QPainter.Antialiasing)
-            p.setPen(QColor(t.low_battery))
-            p.drawRoundedRect(QRectF(3, 1.5, 6, 11.5), 1.5, 1.5)
-            fill = max(1.5, 11.5 * level / 100)
-            p.fillRect(QRectF(4, 13 - fill, 4, fill - 0.5), QColor(t.low_battery))
-            p.end()
-            self.extra.setPixmap(pm)
-            self.extra.show()
-        else:
-            self.extra.hide()
+        self.value.setText(f"{level}%")
+        self.glyph.set_level(level, charging)
 
 
 class BatteryStrip(QWidget):
-    """MelodyStatusInfoViews (detailMain): Case -> Left -> Right, or 'Not connected'."""
+    """Case / left / right battery, centred; or "Not connected"."""
 
     def __init__(self) -> None:
         super().__init__()
         h = QHBoxLayout(self)
         h.setContentsMargins(0, 0, 0, 0)
-        h.setSpacing(4)
-        self.slots = {3: BatterySlot("melody_ui_battery_box_icon_black"),
-                      1: BatterySlot("melody_ui_battery_left_icon_black"),
-                      2: BatterySlot("melody_ui_battery_right_icon_black")}
+        h.setSpacing(22)
+        h.addStretch(1)
+        self.slots = {1: BatterySlot("melody_ui_battery_left_icon_black"),
+                      2: BatterySlot("melody_ui_battery_right_icon_black"),
+                      3: BatterySlot("melody_ui_battery_box_icon_black")}
         for s in self.slots.values():
             h.addWidget(s)
-        self.dot = QLabel()
-        self.dot.setFixedSize(8, 8)
         self.not_connected = label("", "statusGrey")
-        h.addWidget(self.dot)
         h.addWidget(self.not_connected)
         h.addStretch(1)
-        self.setFixedHeight(23)
+        self.setFixedHeight(26)
 
     def update_state(self, connected: bool, battery: dict, text_not_connected: str) -> None:
-        t = theme.current()
         for s in self.slots.values():
             s.refresh_icon()
         if not connected:
             for s in self.slots.values():
                 s._last = None
-            for s in self.slots.values():
                 s.hide()
-            pm = QPixmap(16, 16)
-            pm.setDevicePixelRatio(2)
-            pm.fill(Qt.transparent)
-            p = QPainter(pm)
-            p.setRenderHint(QPainter.Antialiasing)
-            p.setPen(Qt.NoPen)
-            p.setBrush(t.c("label_tertiary"))
-            p.drawEllipse(QRectF(1, 1, 6, 6))
-            p.end()
-            self.dot.setPixmap(pm)
-            self.dot.show()
             self.not_connected.setText(text_not_connected)
             self.not_connected.show()
             return
-        self.dot.hide()
         self.not_connected.hide()
         for side, slot in self.slots.items():
             b = battery.get(side)
@@ -567,74 +812,153 @@ class BatteryStrip(QWidget):
 
 
 class ProductImage(QWidget):
-    """MelodyDetailModelView: 339px square box with a 225px product image; the list overlaps
-    its bottom 57px - we simply don't reserve that area."""
+    """Hero product image (fallback render shipped with the app)."""
 
-    def __init__(self, image: str = "melody_ui_detail_default_img.webp") -> None:
+    _cache: dict[str, QPixmap] = {}
+
+    def __init__(self, image: str = "melody_ui_detail_default_img.webp", size: int = 210) -> None:
         super().__init__()
-        self.pm = QPixmap(os.path.join(_ASSETS, "images", image))
-        self.setFixedHeight(339 - 57)
-
-    def set_image(self, image: str) -> None:
-        pm = QPixmap(os.path.join(_ASSETS, "images", image))
-        if not pm.isNull():
-            self.pm = pm
-            self.update()
+        if image not in self._cache:
+            self._cache[image] = QPixmap(os.path.join(_ASSETS, "images", image))
+        self.pm = self._cache[image]
+        self.size = size
+        self.setFixedHeight(size + 8)
 
     def paintEvent(self, _e) -> None:  # noqa: N802
         if self.pm.isNull():
             return
         p = QPainter(self)
         p.setRenderHint(QPainter.SmoothPixmapTransform)
-        size = 225
-        x = (self.width() - size) / 2
-        y = (339 - size) / 2
-        p.drawPixmap(QRectF(x, y, size, size).toRect(), self.pm)
+        x = (self.width() - self.size) / 2
+        p.drawPixmap(QRectF(x, 4, self.size, self.size).toRect(), self.pm)
 
 
-# --------------------------------------------------------------------------- top bar
-class TopBar(QWidget):
-    back = Signal()
-
-    def __init__(self, title: str = "", show_back: bool = True) -> None:
+# =========================================================================== navigation bar
+class BackButton(QAbstractButton, _Pressable):
+    def __init__(self) -> None:
         super().__init__()
-        self.setFixedHeight(56)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedHeight(44)
+        self._init_press()
+        self.setText("")
+
+    def setText(self, text: str) -> None:  # noqa: N802
+        f = theme.text_font("back")
+        if text and QFontMetricsCompat.width(f, text) > 110:     # iOS: too long -> generic "Back"
+            from .strings import S
+            text = S("coui_toolbar_navigation_back") or text
+        super().setText(text)
+        self.setFixedWidth(28 + QFontMetricsCompat.width(f, text) + 6)
+
+    def mousePressEvent(self, e) -> None:  # noqa: N802
+        self._press_down()
+        super().mousePressEvent(e)
+
+    def mouseReleaseEvent(self, e) -> None:  # noqa: N802
+        self._press_up()
+        super().mouseReleaseEvent(e)
+
+    def paintEvent(self, _e) -> None:  # noqa: N802
+        t = theme.current()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setOpacity(1.0 - 0.65 * self._press.value)                 # iOS bar-button dim on press
+        color = QColor(t.accent)
+        draw_chevron(p, 14, self.height() / 2, 18, color, left=True, width=2.6)
+        p.setPen(color)
+        p.setFont(theme.text_font("back"))
+        p.drawText(QRectF(28, 0, self.width() - 28, self.height()), Qt.AlignVCenter | Qt.AlignLeft,
+                   p.fontMetrics().elidedText(self.text(), Qt.ElideRight, self.width() - 30))
+
+
+class QFontMetricsCompat:
+    @staticmethod
+    def width(f: QFont, text: str) -> int:
+        from PySide6.QtGui import QFontMetrics
+        return QFontMetrics(f).horizontalAdvance(text)
+
+
+class NavBar(QWidget):
+    """Translucent navigation bar: back button, inline title that fades in once the large title
+    scrolls away, and a blurred material + hairline that appear when content is underneath."""
+    back = Signal()
+    HEIGHT = 52
+
+    def __init__(self, show_back: bool = True) -> None:
+        super().__init__()
+        self.setFixedHeight(self.HEIGHT)
+        self._scrolled = 0.0         # 0 = at top, 1 = content under the bar
+        self._title_alpha = 0.0
+        self._backdrop: Optional[QPixmap] = None
+        self.text = ""
         h = QHBoxLayout(self)
-        h.setContentsMargins(8, 8, 8, 0)
-        h.setSpacing(4)
-        self.back_btn = button("", "icon")
-        self.back_btn.setFixedSize(40, 40)
+        h.setContentsMargins(4, 4, 8, 4)
+        self.back_btn = BackButton()
         self.back_btn.clicked.connect(self.back.emit)
         h.addWidget(self.back_btn)
+        h.addStretch(1)
+        self.right = QHBoxLayout()
+        h.addLayout(self.right)
         if not show_back:
             self.back_btn.hide()
-        self.title = label(title, "pageTitle")
-        h.addWidget(self.title, 1)
-        self.right = QHBoxLayout()
-        self.right.setSpacing(2)
-        h.addLayout(self.right)
-        self.refresh_icons()
 
-    def add_action(self, icon: str, cb: Callable[[], None], tip: str = "") -> QPushButton:
-        b = button("", "icon")
-        b.setFixedSize(40, 40)
-        if tip:
-            b.setToolTip(tip)
-        b.setProperty("icon_name", icon)
-        b.clicked.connect(cb)
-        self.right.addWidget(b)
-        self.refresh_icons()
-        return b
+    def set_back_text(self, text: str) -> None:
+        self.back_btn.setText(text)
+
+    def set_title(self, text: str) -> None:
+        self.text = text
+        self.update()
+
+    def set_scroll(self, scrolled: float, title_alpha: float) -> None:
+        if abs(scrolled - self._scrolled) > 0.01 or abs(title_alpha - self._title_alpha) > 0.01:
+            self._scrolled, self._title_alpha = scrolled, title_alpha
+            self.update()
+
+    def set_backdrop(self, pm: Optional[QPixmap]) -> None:
+        self._backdrop = pm
+        self.update()
 
     def refresh_icons(self) -> None:
+        self.update()
+        self.back_btn.update()
+
+    def paintEvent(self, _e) -> None:  # noqa: N802
         t = theme.current()
-        from PySide6.QtGui import QIcon
-        theme.style_label(self.title, self.title.objectName() or "pageTitle")
-        self.back_btn.setStyleSheet(theme.qss_button("icon"))
-        self.back_btn.setIcon(QIcon(drawable_pixmap("coui_back_arrow_normal", 24, t.icon_tint, True)))
-        self.back_btn.setIconSize(QSize(24, 24))
-        for i in range(self.right.count()):
-            w = self.right.itemAt(i).widget()
-            if w is not None and w.property("icon_name"):
-                w.setIcon(QIcon(drawable_pixmap(w.property("icon_name"), 24, t.icon_tint, True)))
-                w.setIconSize(QSize(24, 24))
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        if self._scrolled > 0.01:
+            p.setOpacity(self._scrolled)
+            if self._backdrop is not None:
+                p.drawPixmap(self.rect(), self._backdrop)
+                p.fillRect(self.rect(), t.c("nav_material"))
+            else:
+                p.fillRect(self.rect(), t.c("page_bg"))
+            p.fillRect(QRectF(0, self.height() - 0.5, self.width(), 0.5), t.c("separator"))
+            p.setOpacity(1.0)
+        if self._title_alpha > 0.01 and self.text:
+            p.setOpacity(self._title_alpha)
+            p.setPen(theme.text_color("navTitle"))
+            p.setFont(theme.text_font("navTitle"))
+            side = (self.back_btn.width() + 12) if self.back_btn.isVisible() else 16
+            w = max(40, self.width() - 2 * side)
+            p.drawText(QRectF(side, 0, w, self.height()), Qt.AlignCenter,
+                       p.fontMetrics().elidedText(self.text, Qt.ElideRight, w))
+
+
+def blur_pixmap(src: QPixmap, radius_factor: int = 8) -> QPixmap:
+    """Cheap frosted-glass blur: downscale + smooth upscale twice (backdrop material)."""
+    if src.isNull():
+        return src
+    img = src.toImage().convertToFormat(QImage.Format_ARGB32_Premultiplied)
+    w, h = img.width(), img.height()
+    small = img.scaled(max(1, w // radius_factor), max(1, h // radius_factor), Qt.IgnoreAspectRatio,
+                       Qt.SmoothTransformation)
+    small = small.scaled(max(1, w // (radius_factor * 2)), max(1, h // (radius_factor * 2)),
+                         Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+    out = QPixmap.fromImage(small.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation))
+    out.setDevicePixelRatio(src.devicePixelRatio())
+    return out
+
+
+# backwards-compatible name used by pages
+TopBar = NavBar
