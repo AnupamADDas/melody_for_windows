@@ -1,10 +1,23 @@
 ﻿# Melody for Windows
 
 A Windows desktop controller for OnePlus / OPPO earbuds that speak the HeyMelody protocol.
-The protocol was reverse engineered from the decompiled HeyMelody Android app (v117.8.0)
-in `../decompile`. Detailed protocol notes with source citations are in `../docs/`.
 
 Verified end to end against a **OnePlus Nord Buds 3 Pro** (firmware 155/155/100).
+
+## Screenshots
+
+<table>
+  <tr>
+    <td align="center"><img src="screenshots/device.png" width="260" alt="Device page"><br>Device page</td>
+    <td align="center"><img src="screenshots/noise-levels-sheet.png" width="260" alt="Noise cancellation level sheet"><br>Noise cancellation level</td>
+    <td align="center"><img src="screenshots/equalizer.png" width="260" alt="Equalizer with BassWave"><br>Equalizer</td>
+  </tr>
+  <tr>
+    <td align="center"><img src="screenshots/earbud-controls.png" width="260" alt="Earbud controls"><br>Earbud controls</td>
+    <td align="center"><img src="screenshots/custom-eq.png" width="260" alt="Custom EQ editor"><br>Custom EQ editor</td>
+    <td align="center"><img src="screenshots/dual-connection.png" width="260" alt="Dual connection"><br>Dual connection</td>
+  </tr>
+</table>
 
 ## The UI
 
